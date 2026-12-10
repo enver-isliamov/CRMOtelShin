@@ -55,12 +55,27 @@ export const getClientHeaders = (): string[] => {
 // ============================================================================
 
 export const LocalCRMStorage = {
+    isSyncedFromDb(): boolean {
+        try {
+            return localStorage.getItem('crm_synced_from_db') === '1';
+        } catch {
+            return false;
+        }
+    },
+    markSyncedFromDb() {
+        try {
+            localStorage.setItem('crm_synced_from_db', '1');
+        } catch {}
+    },
     getClients(): Client[] {
         try {
             const data = localStorage.getItem('crm_clients');
             if (data) {
                 const parsed: Client[] = JSON.parse(data);
-                // Auto-sync real imported database if not yet present in localStorage
+                // Never inject mockData once real DB data has been synced
+                if (this.isSyncedFromDb()) {
+                    return parsed;
+                }
                 if (!parsed.some(c => c['Имя клиента'] === 'Enrike Tomas' || c.id === 'c_real_1')) {
                     const combined = [...INITIAL_CLIENTS, ...parsed.filter(c => !c.id.startsWith('c_171060000'))];
                     localStorage.setItem('crm_clients', JSON.stringify(combined));
@@ -68,10 +83,11 @@ export const LocalCRMStorage = {
                 }
                 return parsed;
             }
+            if (this.isSyncedFromDb()) return [];
             localStorage.setItem('crm_clients', JSON.stringify(INITIAL_CLIENTS));
             return [...INITIAL_CLIENTS];
         } catch (e) {
-            return [...INITIAL_CLIENTS];
+            return this.isSyncedFromDb() ? [] : [...INITIAL_CLIENTS];
         }
     },
     saveClients(clients: Client[]) {
@@ -95,6 +111,10 @@ export const LocalCRMStorage = {
             const data = localStorage.getItem('crm_archive');
             if (data) {
                 const parsed: Client[] = JSON.parse(data);
+                // Never inject mockData once real DB data has been synced
+                if (this.isSyncedFromDb()) {
+                    return parsed;
+                }
                 if (!parsed.some(c => c['Имя клиента'] === 'Денис Грошев' || c.id === 'arc_1')) {
                     const customUserItems = parsed.filter(c => !c.id.startsWith('arc_real_') && !c.id.startsWith('c_171060004'));
                     const combined = [...INITIAL_ARCHIVE, ...customUserItems.filter(u => !INITIAL_ARCHIVE.some(a => a.id === u.id || (a['Договор'] && a['Договор'] === u['Договор'])))];
@@ -103,10 +123,11 @@ export const LocalCRMStorage = {
                 }
                 return parsed;
             }
+            if (this.isSyncedFromDb()) return [];
             localStorage.setItem('crm_archive', JSON.stringify(INITIAL_ARCHIVE));
             return [...INITIAL_ARCHIVE];
         } catch (e) {
-            return [...INITIAL_ARCHIVE];
+            return this.isSyncedFromDb() ? [] : [...INITIAL_ARCHIVE];
         }
     },
     saveArchive(archive: Client[]) {
@@ -225,7 +246,10 @@ export function executeLocalAction(action: string, payload: any = {}, user: stri
             if (!newClient['Дата добавления']) {
                 newClient['Дата добавления'] = new Date().toISOString().split('T')[0];
             }
-            LocalCRMStorage.saveClients([newClient, ...clients]);
+            if (typeof newClient.photoUrls === 'string') {
+                newClient.photoUrls = newClient.photoUrls.length > 0 ? newClient.photoUrls.split(',') : [];
+            }
+            LocalCRMStorage.saveClients([newClient, ...clients.filter(c => c.id !== newClient.id)]);
             LocalCRMStorage.logHistory(newClient.id, user, 'Клиент создан', 'Добавлен через CRM');
             return { status: 'success', newId: newClient.id };
         }
@@ -256,19 +280,8 @@ export function executeLocalAction(action: string, payload: any = {}, user: stri
 
         case 'delete': {
             const clientId = payload.clientId;
-            const target = clients.find(c => c.id === clientId) || archive.find(c => c.id === clientId);
-            const targetPhone = target ? normalizePhone(target['Телефон']) : '';
-            const targetContract = target ? String(target['Договор'] || '').trim() : '';
-
-            const shouldRemove = (c: Client) => {
-                if (c.id === clientId) return true;
-                if (targetContract && targetContract !== '0000 00 00' && String(c['Договор'] || '').trim() === targetContract) return true;
-                if (targetPhone && targetPhone.length >= 7 && normalizePhone(c['Телефон']) === targetPhone) return true;
-                return false;
-            };
-
-            LocalCRMStorage.saveClients(clients.filter(c => !shouldRemove(c)));
-            LocalCRMStorage.saveArchive(archive.filter(c => !shouldRemove(c)));
+            LocalCRMStorage.saveClients(clients.filter(c => c.id !== clientId));
+            LocalCRMStorage.saveArchive(archive.filter(c => c.id !== clientId));
             return { status: 'success' };
         }
 
@@ -705,6 +718,23 @@ export class PostgresCRMProvider implements ICRMProvider {
             }
 
             setServerHasPostgres(true);
+
+            // Mirror successful PostgreSQL mutation into localStorage + IndexedDB immediately
+            // so local cache never lags behind edits made in client cards.
+            if (isMutation) {
+                try {
+                    const mirrorPayload = { ...finalPayload };
+                    if (result?.newId && mirrorPayload.client && !mirrorPayload.client.id) {
+                        mirrorPayload.client = { ...mirrorPayload.client, id: result.newId };
+                    }
+                    executeLocalAction(action, mirrorPayload, user.username);
+                    offlineStorage.cacheClients(LocalCRMStorage.getClients()).catch(() => {});
+                    offlineStorage.cacheArchive(LocalCRMStorage.getArchive()).catch(() => {});
+                } catch (cacheErr) {
+                    console.warn('[PostgresProvider] Failed to mirror mutation to local cache:', cacheErr);
+                }
+            }
+
             return result as T;
         } catch (e: any) {
             return applyLocallyAndSyncOrQueue(`Ошибка: ${e?.message}`, true);
@@ -766,6 +796,7 @@ export class PostgresCRMProvider implements ICRMProvider {
                     const clients = await processClients(supaData.clients);
                     const archive = await processClients(supaData.archive);
                     if (clients.length > 0 || archive.length > 0) {
+                        LocalCRMStorage.markSyncedFromDb();
                         offlineStorage.cacheClients(clients).catch(() => {});
                         offlineStorage.cacheArchive(archive).catch(() => {});
                         LocalCRMStorage.saveClients(clients);
@@ -781,6 +812,14 @@ export class PostgresCRMProvider implements ICRMProvider {
         const result = await this.executeQuery('getclients');
         const clients = await processClients(result.clients);
         const archive = await processClients(result.archive);
+
+        // Если ответ получен от реальной БД (PostgreSQL), синхронизируем локальный кэш
+        // и запрещаем повторную подстановку mockData
+        if (getServerHasPostgres() === true) {
+            LocalCRMStorage.markSyncedFromDb();
+            LocalCRMStorage.saveClients(clients);
+            LocalCRMStorage.saveArchive(archive);
+        }
 
         // Кэшируем актуальные данные клиентов в IndexedDB для быстрого офлайн-доступа
         offlineStorage.cacheClients(clients).catch(() => {});

@@ -533,6 +533,8 @@ export default async function handler(req: any, res: any) {
       }
 
       case 'import': {
+        const onlyMissing = Boolean(payload.onlyMissing);
+
         // 1. Fetch existing records to build lookup maps for strict deduplication
         const existingClientsRes = await pool.query('SELECT id, contract, name, phone FROM clients');
         const existingIds = new Set<string>();
@@ -574,18 +576,21 @@ export default async function handler(req: any, res: any) {
 
         let addedCount = 0;
         let updatedCount = 0;
+        let skippedCount = 0;
+        const processedContractsInPayload = new Set<string>();
 
         const processClient = async (c: any, isArchived: boolean) => {
             const contract = c['Договор'] ? String(c['Договор']).trim().toLowerCase() : '';
             const name = c['Имя клиента'] ? String(c['Имя клиента']).trim().toLowerCase() : '';
             const phoneNorm = normalizePhoneDigits(c['Телефон']);
             const rawId = c.id ? String(c.id).trim() : '';
+
+            // Prevent archive entry in same payload from flipping an already-processed active contract
+            if (isArchived && contract && processedContractsInPayload.has(contract)) {
+                skippedCount++;
+                return;
+            }
             
-            // PRIORITY:
-            // 1. Existing record with exact same ID
-            // 2. Existing record with exact same contract number
-            // 3. If no contract number, existing contract-less record with same name + normalized phone
-            // 4. Otherwise use provided ID or deterministic hash ID
             let clientId = '';
             if (rawId && existingIds.has(rawId)) {
                 clientId = rawId;
@@ -600,6 +605,14 @@ export default async function handler(req: any, res: any) {
             }
 
             const alreadyExists = existingIds.has(clientId);
+
+            // In safe mode, NEVER overwrite existing DB rows or flip their is_archived flag
+            if (onlyMissing && alreadyExists) {
+                skippedCount++;
+                if (contract) processedContractsInPayload.add(contract);
+                return;
+            }
+
             const clientData = { ...c, id: clientId };
             
             await pool.query(
@@ -614,8 +627,10 @@ export default async function handler(req: any, res: any) {
                 existingIds.add(clientId);
             }
 
-            // Update maps so duplicates within the same import payload are also collapsed
-            if (contract) clientByContract.set(contract, clientId);
+            if (contract) {
+                clientByContract.set(contract, clientId);
+                processedContractsInPayload.add(contract);
+            }
             if (!contract && name && phoneNorm) clientByNamePhoneNoContract.set(`${name}_${phoneNorm}`, clientId);
         };
 
@@ -663,10 +678,12 @@ export default async function handler(req: any, res: any) {
         result.importedArchive = importedArchive;
         result.addedCount = addedCount;
         result.updatedCount = updatedCount;
+        result.skippedCount = skippedCount;
         result.totalCount = importedClients + importedArchive;
-        result.message = `Готово (без дублей): добавлено ${addedCount} новых, обновлено ${updatedCount} существующих записей.`;
+        result.message = onlyMissing
+          ? `Синхронизация завершена: добавлено ${addedCount} новых, пропущено ${skippedCount} уже существующих в базе.`
+          : `Готово (без дублей): добавлено ${addedCount} новых, обновлено ${updatedCount} существующих записей.`;
 
-        // 2. Двусторонняя синхронизация: выгружаем актуальные данные из БД Vercel и отправляем их обратно в GAS (Batch Sync)
         if (payload.googleSheetId) {
             try {
                 const activeRes = await pool.query('SELECT data FROM clients WHERE is_archived = FALSE');
@@ -681,6 +698,205 @@ export default async function handler(req: any, res: any) {
                 console.error("Failed to batch sync to GAS after import", e);
             }
         }
+        break;
+      }
+
+      case 'inspect_duplicates':
+      case 'cleanup_duplicates': {
+        const allRes = await pool.query(
+          'SELECT id, contract, name, phone, status, is_archived, data, created_at, updated_at FROM clients ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST'
+        );
+
+        const normalizePhone = (raw: any): string => {
+          const firstLine = String(raw || '').split(/[\n,;]/)[0];
+          const digits = firstLine.replace(/\D/g, '');
+          if (digits.length === 11 && (digits.startsWith('7') || digits.startsWith('8'))) {
+            return digits.slice(1);
+          }
+          return digits;
+        };
+
+        const normText = (v: any) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+        // Build deterministic duplicate key:
+        // 1. If contract is non-empty -> group by normalized contract
+        // 2. Otherwise -> group by name + normalized phone + start_date + tire_brand + tire_size
+        const groupMap = new Map<string, { reason: string; rows: any[] }>();
+        for (const row of allRes.rows) {
+          const d = row.data && typeof row.data === 'object' ? row.data : {};
+          const contract = normText(row.contract || d['Договор']);
+          const name = normText(row.name || d['Имя клиента']);
+          const phone = normalizePhone(row.phone || d['Телефон']);
+
+          let key = '';
+          let reason = '';
+          if (contract) {
+            key = `contract::${contract}`;
+            reason = `Одинаковый договор «${row.contract || d['Договор']}»`;
+          } else if (name || phone) {
+            const start = normText(d['Начало']);
+            const brand = normText(d['Бренд_Модель']);
+            const size = normText(d['Размер шин']);
+            key = `order::${name}|${phone}|${start}|${brand}|${size}`;
+            reason = `Одинаковые ФИО + телефон + заказ (без договора)`;
+          } else {
+            continue;
+          }
+
+          if (!groupMap.has(key)) {
+            groupMap.set(key, { reason, rows: [] });
+          }
+          groupMap.get(key)!.rows.push(row);
+        }
+
+        // Also detect exact-same name + phone + start_date + brand + size even when one row had a contract and another didn't
+        const duplicateGroups: Array<{
+          key: string;
+          reason: string;
+          keep: any;
+          duplicates: any[];
+        }> = [];
+
+        const scoreRow = (row: any): number => {
+          const d = row.data && typeof row.data === 'object' ? row.data : {};
+          let score = 0;
+          // Prefer records with richer data, chat_id, photos, and newer updated_at
+          if (d['Chat ID']) score += 20;
+          if (Array.isArray(d.photoUrls) && d.photoUrls.length > 0) score += 15;
+          if (d['metadata'] && Object.keys(d['metadata']).length > 0) score += 10;
+          if (d['Адрес клиента']) score += 5;
+          if (d['Номер Авто']) score += 5;
+          if (!row.is_archived) score += 8;
+          // Avoid preferring mock IDs (c_real_ / arc_) over real production IDs when equal
+          if (String(row.id).startsWith('c_real_') || String(row.id).startsWith('arc_')) {
+            score -= 2;
+          }
+          return score;
+        };
+
+        for (const [key, group] of groupMap.entries()) {
+          if (group.rows.length <= 1) continue;
+          const sorted = [...group.rows].sort((a, b) => {
+            const diff = scoreRow(b) - scoreRow(a);
+            if (diff !== 0) return diff;
+            const ta = new Date(a.updated_at || a.created_at || 0).getTime();
+            const tb = new Date(b.updated_at || b.created_at || 0).getTime();
+            return tb - ta;
+          });
+          duplicateGroups.push({
+            key,
+            reason: group.reason,
+            keep: sorted[0],
+            duplicates: sorted.slice(1),
+          });
+        }
+
+        const extraDuplicateRowsCount = duplicateGroups.reduce((acc, g) => acc + g.duplicates.length, 0);
+        const activeCount = allRes.rows.filter(r => !r.is_archived).length;
+        const archiveCount = allRes.rows.filter(r => r.is_archived).length;
+
+        if (action === 'inspect_duplicates') {
+          result.totalRows = allRes.rows.length;
+          result.activeCount = activeCount;
+          result.archiveCount = archiveCount;
+          result.duplicateGroupsCount = duplicateGroups.length;
+          result.extraDuplicateRowsCount = extraDuplicateRowsCount;
+          result.groups = duplicateGroups.slice(0, 30).map(g => ({
+            key: g.key,
+            reason: g.reason,
+            keep: {
+              id: g.keep.id,
+              name: g.keep.name || g.keep.data?.['Имя клиента'] || 'Без имени',
+              phone: g.keep.phone || g.keep.data?.['Телефон'] || '',
+              contract: g.keep.contract || g.keep.data?.['Договор'] || '',
+              is_archived: Boolean(g.keep.is_archived),
+            },
+            duplicates: g.duplicates.map(dup => ({
+              id: dup.id,
+              name: dup.name || dup.data?.['Имя клиента'] || 'Без имени',
+              phone: dup.phone || dup.data?.['Телефон'] || '',
+              contract: dup.contract || dup.data?.['Договор'] || '',
+              is_archived: Boolean(dup.is_archived),
+            })),
+          }));
+          result.message =
+            extraDuplicateRowsCount > 0
+              ? `Найдено ${extraDuplicateRowsCount} дублирующихся записей в ${duplicateGroups.length} группах (всего в базе: ${allRes.rows.length}).`
+              : `Дубликатов в базе Supabase не найдено (всего уникальных записей: ${allRes.rows.length}).`;
+          break;
+        }
+
+        // action === 'cleanup_duplicates'
+        if (extraDuplicateRowsCount === 0) {
+          result.deletedCount = 0;
+          result.activeCount = activeCount;
+          result.archiveCount = archiveCount;
+          result.message = 'Дубликатов в базе не обнаружено — удалять нечего.';
+          break;
+        }
+
+        const dbClient = await pool.connect();
+        let deletedCount = 0;
+        try {
+          await dbClient.query('BEGIN');
+          for (const g of duplicateGroups) {
+            const keepRow = g.keep;
+            const mergedData = { ...(keepRow.data || {}) };
+            const photoSet = new Set<string>(
+              Array.isArray(mergedData.photoUrls) ? mergedData.photoUrls : []
+            );
+
+            for (const dup of g.duplicates) {
+              const dupData = dup.data && typeof dup.data === 'object' ? dup.data : {};
+              if (!mergedData['Chat ID'] && dupData['Chat ID']) {
+                mergedData['Chat ID'] = dupData['Chat ID'];
+              }
+              if (Array.isArray(dupData.photoUrls)) {
+                dupData.photoUrls.forEach((p: string) => photoSet.add(p));
+              }
+
+              // Reassign child references safely before deleting duplicate row
+              for (const relSql of [
+                'UPDATE storage_orders SET client_id = $1 WHERE client_id = $2',
+                'UPDATE history SET client_id = $1 WHERE client_id = $2',
+                'UPDATE messages SET client_id = $1 WHERE client_id = $2',
+              ]) {
+                await dbClient.query('SAVEPOINT sp_rel');
+                try {
+                  await dbClient.query(relSql, [keepRow.id, dup.id]);
+                  await dbClient.query('RELEASE SAVEPOINT sp_rel');
+                } catch {
+                  await dbClient.query('ROLLBACK TO SAVEPOINT sp_rel');
+                }
+              }
+
+              await dbClient.query('DELETE FROM clients WHERE id = $1', [dup.id]);
+              deletedCount++;
+            }
+
+            mergedData.id = keepRow.id;
+            if (photoSet.size > 0) mergedData.photoUrls = Array.from(photoSet);
+
+            await dbClient.query(
+              'UPDATE clients SET data = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+              [JSON.stringify(mergedData), keepRow.id]
+            );
+          }
+          await dbClient.query('COMMIT');
+        } catch (txErr) {
+          await dbClient.query('ROLLBACK');
+          throw txErr;
+        } finally {
+          dbClient.release();
+        }
+
+        const afterRes = await pool.query(
+          'SELECT COUNT(*) FILTER (WHERE is_archived = FALSE)::int AS active_count, COUNT(*) FILTER (WHERE is_archived = TRUE)::int AS archive_count FROM clients'
+        );
+        result.deletedCount = deletedCount;
+        result.activeCount = afterRes.rows[0]?.active_count ?? 0;
+        result.archiveCount = afterRes.rows[0]?.archive_count ?? 0;
+        result.message = `Очистка завершена: удалено ${deletedCount} дублей. В базе осталось ${result.activeCount} активных и ${result.archiveCount} архивных записей.`;
         break;
       }
         

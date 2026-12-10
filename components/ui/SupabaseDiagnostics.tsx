@@ -118,8 +118,22 @@ export const SupabaseDiagnostics: React.FC<{
   const [isRunningSetup, setIsRunningSetup] = useState(false);
   const [isCopyingSql, setIsCopyingSql] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const [isCheckingDuplicates, setIsCheckingDuplicates] = useState(false);
+  const [isCleaningDuplicates, setIsCleaningDuplicates] = useState(false);
   const [copiedVar, setCopiedVar] = useState<string | null>(null);
   const [syncQueueCount, setSyncQueueCount] = useState(0);
+
+  const [duplicateReport, setDuplicateReport] = useState<{
+    checked: boolean;
+    totalRows: number;
+    extraDuplicateRowsCount: number;
+    groups: Array<{
+      key: string;
+      reason: string;
+      keep: { id: string; name: string; phone: string; contract: string; is_archived: boolean };
+      duplicates: Array<{ id: string; name: string; phone: string; contract: string; is_archived: boolean }>;
+    }>;
+  } | null>(null);
 
   const [dbStats, setDbStats] = useState<{
     checked: boolean;
@@ -381,11 +395,15 @@ export const SupabaseDiagnostics: React.FC<{
           return;
         }
 
+        const dbAlreadyHasRows =
+          dbStats.checked && ((dbStats.activeCount ?? 0) + (dbStats.archiveCount ?? 0) > 0);
+
         const res = await fetch('/api/crm', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             action: 'import',
+            onlyMissing: dbAlreadyHasRows,
             clients: active,
             archive,
             masters,
@@ -430,6 +448,199 @@ export const SupabaseDiagnostics: React.FC<{
       notify(`Ошибка переноса: ${err?.message || err}`, 'error');
     } finally {
       setIsImporting(false);
+    }
+  };
+
+  const runClientSideDuplicateAudit = async (applyCleanup: boolean) => {
+    let active = LocalCRMStorage.getClients();
+    let archive = LocalCRMStorage.getArchive();
+    let sourceLabel = 'локальной базе';
+
+    if (hasDirectConfig) {
+      try {
+        const remote = await supabaseService.fetchClients();
+        if (remote && (remote.clients.length > 0 || remote.archive.length > 0)) {
+          active = remote.clients;
+          archive = remote.archive;
+          sourceLabel = 'Supabase (Data API)';
+        }
+      } catch {}
+    }
+
+    const normPhone = (raw: any) => {
+      const firstLine = String(raw || '').split(/[\n,;]/)[0];
+      const digits = firstLine.replace(/\D/g, '');
+      return digits.length === 11 && (digits.startsWith('7') || digits.startsWith('8')) ? digits.slice(1) : digits;
+    };
+    const normText = (v: any) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+    const allRows = [
+      ...active.map((c) => ({ ...c, is_archived: false })),
+      ...archive.map((c) => ({ ...c, is_archived: true })),
+    ];
+
+    const groupMap = new Map<string, { reason: string; rows: any[] }>();
+    for (const row of allRows) {
+      const contract = normText(row['Договор']);
+      const name = normText(row['Имя клиента']);
+      const phone = normPhone(row['Телефон']);
+      let key = '';
+      let reason = '';
+      if (contract) {
+        key = `contract::${contract}`;
+        reason = `Одинаковый договор «${row['Договор']}»`;
+      } else if (name || phone) {
+        key = `order::${name}|${phone}|${normText(row['Начало'])}|${normText(row['Бренд_Модель'])}|${normText(row['Размер шин'])}`;
+        reason = 'Одинаковые ФИО + телефон + заказ (без договора)';
+      } else {
+        continue;
+      }
+      if (!groupMap.has(key)) groupMap.set(key, { reason, rows: [] });
+      groupMap.get(key)!.rows.push(row);
+    }
+
+    const dupGroups: Array<{
+      key: string;
+      reason: string;
+      keep: { id: string; name: string; phone: string; contract: string; is_archived: boolean; raw: any };
+      duplicates: Array<{ id: string; name: string; phone: string; contract: string; is_archived: boolean; raw: any }>;
+    }> = [];
+
+    for (const [key, group] of groupMap.entries()) {
+      if (group.rows.length <= 1) continue;
+      const sorted = [...group.rows].sort((a, b) => Number(Boolean(a.is_archived)) - Number(Boolean(b.is_archived)));
+      const mapEntry = (r: any) => ({
+        id: String(r.id),
+        name: r['Имя клиента'] || 'Без имени',
+        phone: r['Телефон'] || '',
+        contract: r['Договор'] || '',
+        is_archived: Boolean(r.is_archived),
+        raw: r,
+      });
+      dupGroups.push({
+        key,
+        reason: group.reason,
+        keep: mapEntry(sorted[0]),
+        duplicates: sorted.slice(1).map(mapEntry),
+      });
+    }
+
+    const extraCount = dupGroups.reduce((acc, g) => acc + g.duplicates.length, 0);
+
+    if (applyCleanup && extraCount > 0) {
+      const idsToRemove = new Set(dupGroups.flatMap((g) => g.duplicates.map((d) => d.id)));
+      const cleanedActive = active.filter((c) => !idsToRemove.has(String(c.id)));
+      const cleanedArchive = archive.filter((c) => !idsToRemove.has(String(c.id)));
+      LocalCRMStorage.saveClients(cleanedActive);
+      LocalCRMStorage.saveArchive(cleanedArchive);
+      await offlineStorage.cacheClients(cleanedActive).catch(() => {});
+      await offlineStorage.cacheArchive(cleanedArchive).catch(() => {});
+      setDuplicateReport({
+        checked: true,
+        totalRows: cleanedActive.length + cleanedArchive.length,
+        extraDuplicateRowsCount: 0,
+        groups: [],
+      });
+      notify(
+        `Очищено ${extraCount} дублей в ${sourceLabel}. Осталось: ${cleanedActive.length} активных, ${cleanedArchive.length} в архиве.`,
+        'success'
+      );
+      return;
+    }
+
+    setDuplicateReport({
+      checked: true,
+      totalRows: allRows.length,
+      extraDuplicateRowsCount: extraCount,
+      groups: dupGroups.slice(0, 30).map((g) => ({
+        key: g.key,
+        reason: g.reason,
+        keep: { id: g.keep.id, name: g.keep.name, phone: g.keep.phone, contract: g.keep.contract, is_archived: g.keep.is_archived },
+        duplicates: g.duplicates.map((d) => ({ id: d.id, name: d.name, phone: d.phone, contract: d.contract, is_archived: d.is_archived })),
+      })),
+    });
+
+    notify(
+      extraCount > 0
+        ? `Найдено ${extraCount} дублей в ${sourceLabel} (всего записей: ${allRows.length}).`
+        : `Дубликатов в ${sourceLabel} не найдено (всего уникальных записей: ${allRows.length}).`,
+      extraCount > 0 ? 'error' : 'success'
+    );
+  };
+
+  const handleInspectDuplicates = async () => {
+    setIsCheckingDuplicates(true);
+    setFeedback(null);
+    try {
+      if (!hasVercelPostgres) {
+        await runClientSideDuplicateAudit(false);
+        return;
+      }
+
+      const res = await fetch('/api/crm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'inspect_duplicates' }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.status !== 'success') {
+        throw new Error(data.message || `Ошибка сервера (HTTP ${res.status})`);
+      }
+      setDuplicateReport({
+        checked: true,
+        totalRows: data.totalRows ?? 0,
+        extraDuplicateRowsCount: data.extraDuplicateRowsCount ?? 0,
+        groups: Array.isArray(data.groups) ? data.groups : [],
+      });
+      setDbStats({
+        checked: true,
+        activeCount: data.activeCount,
+        archiveCount: data.archiveCount,
+        tablesFound: true,
+      });
+      notify(data.message, data.extraDuplicateRowsCount > 0 ? 'error' : 'success');
+    } catch (err: any) {
+      notify(`Ошибка проверки дублей: ${err?.message || err}`, 'error');
+    } finally {
+      setIsCheckingDuplicates(false);
+    }
+  };
+
+  const handleCleanupDuplicates = async () => {
+    setIsCleaningDuplicates(true);
+    setFeedback(null);
+    try {
+      if (!hasVercelPostgres) {
+        await runClientSideDuplicateAudit(true);
+        return;
+      }
+
+      const res = await fetch('/api/crm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cleanup_duplicates' }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.status !== 'success') {
+        throw new Error(data.message || `Ошибка сервера (HTTP ${res.status})`);
+      }
+      setDuplicateReport({
+        checked: true,
+        totalRows: (data.activeCount ?? 0) + (data.archiveCount ?? 0),
+        extraDuplicateRowsCount: 0,
+        groups: [],
+      });
+      setDbStats({
+        checked: true,
+        activeCount: data.activeCount,
+        archiveCount: data.archiveCount,
+        tablesFound: true,
+      });
+      notify(data.message, 'success');
+    } catch (err: any) {
+      notify(`Ошибка очистки дублей: ${err?.message || err}`, 'error');
+    } finally {
+      setIsCleaningDuplicates(false);
     }
   };
 
@@ -565,15 +776,24 @@ export const SupabaseDiagnostics: React.FC<{
             <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
+                onClick={handleInspectDuplicates}
+                disabled={isCheckingDuplicates}
+                className="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors disabled:opacity-50"
+              >
+                {isCheckingDuplicates ? 'Проверка базы...' : 'Проверить дубли в базе'}
+              </button>
+
+              <button
+                type="button"
                 onClick={handleImportLocalClients}
                 disabled={isImporting}
-                className={`px-4 py-2 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50 ${
-                  dbIsEmptyOnVercel
-                    ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
-                    : 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                }`}
+                className="px-3.5 py-2 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors disabled:opacity-50"
               >
-                {isImporting ? 'Перенос в базу...' : 'Перенести локальных клиентов в Supabase'}
+                {isImporting
+                  ? 'Синхронизация...'
+                  : dbIsEmptyOnVercel
+                  ? 'Перенести локальных клиентов в Supabase'
+                  : 'Добавить только новых локальных'}
               </button>
 
               <button
@@ -582,7 +802,7 @@ export const SupabaseDiagnostics: React.FC<{
                 disabled={isRunningSetup}
                 className="px-3.5 py-2 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors disabled:opacity-50"
               >
-                {isRunningSetup ? 'Обновление таблиц...' : 'Проверить / обновить таблицы'}
+                {isRunningSetup ? 'Обновление таблиц...' : 'Проверить таблицы'}
               </button>
 
               <button
@@ -671,6 +891,17 @@ export const SupabaseDiagnostics: React.FC<{
                 {isTesting ? 'Подключение...' : 'Подключить и синхронизировать'}
               </button>
 
+              {!hasVercelPostgres && (
+                <button
+                  type="button"
+                  onClick={handleInspectDuplicates}
+                  disabled={isCheckingDuplicates}
+                  className="px-3.5 py-2 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors disabled:opacity-50"
+                >
+                  {isCheckingDuplicates ? 'Проверка базы...' : 'Проверить дубли в базе'}
+                </button>
+              )}
+
               {hasDirectConfig && syncQueueCount === 0 && (
                 <button
                   type="button"
@@ -681,6 +912,47 @@ export const SupabaseDiagnostics: React.FC<{
                   {isSyncingQueue ? 'Синхронизация...' : 'Синхронизировать'}
                 </button>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Duplicate Audit Result Table (works in both Vercel Postgres and Local/Data API modes) */}
+        {duplicateReport && duplicateReport.extraDuplicateRowsCount > 0 && (
+          <div className="rounded-lg border border-amber-200 dark:border-amber-900/70 bg-amber-50/40 dark:bg-amber-950/20 overflow-hidden">
+            <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-amber-200/70 dark:border-amber-900/60">
+              <div className="text-xs font-semibold text-amber-900 dark:text-amber-200 tabular-nums">
+                Найдено лишних дублей: {duplicateReport.extraDuplicateRowsCount} (в {duplicateReport.groups.length} группах)
+              </div>
+              <button
+                type="button"
+                onClick={handleCleanupDuplicates}
+                disabled={isCleaningDuplicates}
+                className="px-3 py-1.5 rounded-md text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white transition-colors disabled:opacity-50 tabular-nums"
+              >
+                {isCleaningDuplicates
+                  ? 'Очистка...'
+                  : `Удалить дубли (${duplicateReport.extraDuplicateRowsCount})`}
+              </button>
+            </div>
+            <div className="max-h-52 overflow-y-auto divide-y divide-amber-200/50 dark:divide-amber-900/40">
+              {duplicateReport.groups.map((g) => (
+                <div key={g.key} className="px-3.5 py-2 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                  <div>
+                    <span className="font-semibold text-gray-900 dark:text-gray-100">{g.keep.name}</span>
+                    {g.keep.contract && (
+                      <span className="ml-2 font-mono text-[11px] text-gray-500 dark:text-gray-400">
+                        № {g.keep.contract}
+                      </span>
+                    )}
+                    <span className="ml-2 text-[11px] text-gray-500 dark:text-gray-400">
+                      ({g.reason})
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-gray-600 dark:text-gray-300 tabular-nums shrink-0">
+                    Оставить: <span className="font-mono">{g.keep.is_archived ? 'архив' : 'активен'}</span> · Удалить дублей: <strong>{g.duplicates.length}</strong>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}
