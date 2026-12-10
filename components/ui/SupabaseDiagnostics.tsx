@@ -10,6 +10,7 @@ import {
 import { LocalCRMStorage } from '../../services/api';
 import { syncManager } from '../../services/syncManager';
 import { offlineStorage } from '../../services/offlineStorage';
+import { DuplicateMergeModal, DuplicateGroupItem } from '../DuplicateMergeModal';
 
 const DEFAULT_PROJECT_REF = 'jmhtmsptamohfcgsokwc';
 
@@ -120,6 +121,8 @@ export const SupabaseDiagnostics: React.FC<{
   const [isImporting, setIsImporting] = useState(false);
   const [isCheckingDuplicates, setIsCheckingDuplicates] = useState(false);
   const [isCleaningDuplicates, setIsCleaningDuplicates] = useState(false);
+  const [isResolvingGroup, setIsResolvingGroup] = useState(false);
+  const [activeMergeGroupIndex, setActiveMergeGroupIndex] = useState<number | null>(null);
   const [copiedVar, setCopiedVar] = useState<string | null>(null);
   const [syncQueueCount, setSyncQueueCount] = useState(0);
 
@@ -127,12 +130,7 @@ export const SupabaseDiagnostics: React.FC<{
     checked: boolean;
     totalRows: number;
     extraDuplicateRowsCount: number;
-    groups: Array<{
-      key: string;
-      reason: string;
-      keep: { id: string; name: string; phone: string; contract: string; is_archived: boolean };
-      duplicates: Array<{ id: string; name: string; phone: string; contract: string; is_archived: boolean }>;
-    }>;
+    groups: DuplicateGroupItem[];
   } | null>(null);
 
   const [dbStats, setDbStats] = useState<{
@@ -555,8 +553,24 @@ export const SupabaseDiagnostics: React.FC<{
       groups: dupGroups.slice(0, 30).map((g) => ({
         key: g.key,
         reason: g.reason,
-        keep: { id: g.keep.id, name: g.keep.name, phone: g.keep.phone, contract: g.keep.contract, is_archived: g.keep.is_archived },
-        duplicates: g.duplicates.map((d) => ({ id: d.id, name: d.name, phone: d.phone, contract: d.contract, is_archived: d.is_archived })),
+        keep: {
+          id: g.keep.id,
+          name: g.keep.name,
+          phone: g.keep.phone,
+          contract: g.keep.contract,
+          status: g.keep.raw?.['Статус сделки'] || '',
+          is_archived: g.keep.is_archived,
+          data: { ...(g.keep.raw || {}), id: g.keep.id },
+        },
+        duplicates: g.duplicates.map((d) => ({
+          id: d.id,
+          name: d.name,
+          phone: d.phone,
+          contract: d.contract,
+          status: d.raw?.['Статус сделки'] || '',
+          is_archived: d.is_archived,
+          data: { ...(d.raw || {}), id: d.id },
+        })),
       })),
     });
 
@@ -641,6 +655,89 @@ export const SupabaseDiagnostics: React.FC<{
       notify(`Ошибка очистки дублей: ${err?.message || err}`, 'error');
     } finally {
       setIsCleaningDuplicates(false);
+    }
+  };
+
+  const handleResolveDuplicateGroup = async (params: {
+    groupKey: string;
+    keepId: string;
+    deleteIds: string[];
+    mergedData: Record<string, any>;
+    isArchived: boolean;
+  }) => {
+    setIsResolvingGroup(true);
+    setFeedback(null);
+    try {
+      if (hasVercelPostgres) {
+        const res = await fetch('/api/crm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'resolve_duplicate_group',
+            keepId: params.keepId,
+            deleteIds: params.deleteIds,
+            mergedData: params.mergedData,
+            isArchived: params.isArchived,
+            user: 'Admin',
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== 'success') {
+          throw new Error(data.message || `Ошибка сервера (HTTP ${res.status})`);
+        }
+        setDbStats({
+          checked: true,
+          activeCount: data.activeCount,
+          archiveCount: data.archiveCount,
+          tablesFound: true,
+        });
+        notify(data.message || 'Дубли объединены.', 'success');
+      } else {
+        // Local / Data API preview merge
+        const removeSet = new Set([params.keepId, ...params.deleteIds]);
+        const mergedRecord = { ...params.mergedData, id: params.keepId, is_archived: params.isArchived } as any;
+        const nextActive = LocalCRMStorage.getClients().filter((c) => !removeSet.has(String(c.id)));
+        const nextArchive = LocalCRMStorage.getArchive().filter((c) => !removeSet.has(String(c.id)));
+        if (params.isArchived) {
+          nextArchive.unshift(mergedRecord);
+        } else {
+          nextActive.unshift(mergedRecord);
+        }
+        LocalCRMStorage.saveClients(nextActive);
+        LocalCRMStorage.saveArchive(nextArchive);
+        await offlineStorage.cacheClients(nextActive).catch(() => {});
+        await offlineStorage.cacheArchive(nextArchive).catch(() => {});
+
+        if (hasDirectConfig) {
+          await supabaseService.upsertClient(mergedRecord).catch(() => {});
+          for (const delId of params.deleteIds) {
+            await supabaseService.deleteClient(delId).catch(() => {});
+          }
+        }
+        notify(`Записи объединены, удалено дублей: ${params.deleteIds.length}.`, 'success');
+      }
+
+      // Remove resolved group from current list and advance to next if present
+      setDuplicateReport((prev) => {
+        if (!prev) return prev;
+        const remainingGroups = prev.groups.filter((g) => g.key !== params.groupKey);
+        const remainingExtra = remainingGroups.reduce((acc, g) => acc + g.duplicates.length, 0);
+        if (remainingGroups.length === 0) {
+          setActiveMergeGroupIndex(null);
+        } else if (activeMergeGroupIndex !== null && activeMergeGroupIndex >= remainingGroups.length) {
+          setActiveMergeGroupIndex(remainingGroups.length - 1);
+        }
+        return {
+          ...prev,
+          totalRows: Math.max(0, prev.totalRows - params.deleteIds.length),
+          extraDuplicateRowsCount: remainingExtra,
+          groups: remainingGroups,
+        };
+      });
+    } catch (err: any) {
+      notify(`Ошибка объединения дублей: ${err?.message || err}`, 'error');
+    } finally {
+      setIsResolvingGroup(false);
     }
   };
 
@@ -923,33 +1020,54 @@ export const SupabaseDiagnostics: React.FC<{
               <div className="text-xs font-semibold text-amber-900 dark:text-amber-200 tabular-nums">
                 Найдено лишних дублей: {duplicateReport.extraDuplicateRowsCount} (в {duplicateReport.groups.length} группах)
               </div>
-              <button
-                type="button"
-                onClick={handleCleanupDuplicates}
-                disabled={isCleaningDuplicates}
-                className="px-3 py-1.5 rounded-md text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white transition-colors disabled:opacity-50 tabular-nums"
-              >
-                {isCleaningDuplicates
-                  ? 'Очистка...'
-                  : `Удалить дубли (${duplicateReport.extraDuplicateRowsCount})`}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveMergeGroupIndex(0)}
+                  disabled={isCleaningDuplicates}
+                  className="px-3 py-1.5 rounded-md text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors disabled:opacity-50"
+                >
+                  Сравнить и разобрать ({duplicateReport.groups.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCleanupDuplicates}
+                  disabled={isCleaningDuplicates}
+                  className="px-3 py-1.5 rounded-md text-xs font-semibold border border-rose-300 dark:border-rose-800 bg-white dark:bg-gray-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors disabled:opacity-50 tabular-nums"
+                >
+                  {isCleaningDuplicates
+                    ? 'Очистка...'
+                    : `Объединить все авто (${duplicateReport.extraDuplicateRowsCount})`}
+                </button>
+              </div>
             </div>
-            <div className="max-h-52 overflow-y-auto divide-y divide-amber-200/50 dark:divide-amber-900/40">
-              {duplicateReport.groups.map((g) => (
-                <div key={g.key} className="px-3.5 py-2 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                  <div>
-                    <span className="font-semibold text-gray-900 dark:text-gray-100">{g.keep.name}</span>
-                    {g.keep.contract && (
-                      <span className="ml-2 font-mono text-[11px] text-gray-500 dark:text-gray-400">
-                        № {g.keep.contract}
+            <div className="max-h-60 overflow-y-auto divide-y divide-amber-200/50 dark:divide-amber-900/40">
+              {duplicateReport.groups.map((g, idx) => (
+                <div key={g.key} className="px-3.5 py-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-semibold text-gray-900 dark:text-gray-100">{g.keep.name}</span>
+                      {g.keep.contract && (
+                        <span className="font-mono text-[11px] text-gray-500 dark:text-gray-400">
+                          № {g.keep.contract}
+                        </span>
+                      )}
+                      <span className="text-[11px] text-amber-700 dark:text-amber-300 tabular-nums">
+                        {g.duplicates.length + 1} записи
                       </span>
-                    )}
-                    <span className="ml-2 text-[11px] text-gray-500 dark:text-gray-400">
-                      ({g.reason})
-                    </span>
+                    </div>
+                    <div className="text-[11px] text-gray-500 dark:text-gray-400 mt-0.5">
+                      {g.reason}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-gray-600 dark:text-gray-300 tabular-nums shrink-0">
-                    Оставить: <span className="font-mono">{g.keep.is_archived ? 'архив' : 'активен'}</span> · Удалить дублей: <strong>{g.duplicates.length}</strong>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setActiveMergeGroupIndex(idx)}
+                      className="px-2.5 py-1.5 rounded-md text-xs font-semibold bg-white dark:bg-gray-900 border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-colors"
+                    >
+                      Сравнить и объединить
+                    </button>
                   </div>
                 </div>
               ))}
@@ -1116,6 +1234,27 @@ export const SupabaseDiagnostics: React.FC<{
           </div>
         )}
       </div>
+      {/* Side-by-side Duplicate Comparison & Smart Merge Modal */}
+      {activeMergeGroupIndex !== null &&
+        duplicateReport &&
+        duplicateReport.groups[activeMergeGroupIndex] && (
+          <DuplicateMergeModal
+            group={duplicateReport.groups[activeMergeGroupIndex]}
+            groupIndex={activeMergeGroupIndex}
+            totalGroups={duplicateReport.groups.length}
+            isSubmitting={isResolvingGroup}
+            onClose={() => setActiveMergeGroupIndex(null)}
+            onSkip={
+              duplicateReport.groups.length > 1
+                ? () =>
+                    setActiveMergeGroupIndex((prev) =>
+                      prev === null ? null : (prev + 1) % duplicateReport.groups.length
+                    )
+                : undefined
+            }
+            onResolve={handleResolveDuplicateGroup}
+          />
+        )}
     </section>
   );
 };

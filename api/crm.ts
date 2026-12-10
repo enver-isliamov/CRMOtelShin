@@ -795,6 +795,27 @@ export default async function handler(req: any, res: any) {
         const activeCount = allRes.rows.filter(r => !r.is_archived).length;
         const archiveCount = allRes.rows.filter(r => r.is_archived).length;
 
+        const formatRowForInspect = (row: any) => {
+          const d = row.data && typeof row.data === 'object' ? row.data : {};
+          return {
+            id: String(row.id),
+            name: row.name || d['Имя клиента'] || 'Без имени',
+            phone: row.phone || d['Телефон'] || '',
+            contract: row.contract || d['Договор'] || '',
+            status: row.status || d['Статус сделки'] || '',
+            is_archived: Boolean(row.is_archived),
+            updated_at: row.updated_at || row.created_at || null,
+            data: {
+              ...d,
+              id: String(row.id),
+              'Имя клиента': d['Имя клиента'] || row.name || '',
+              'Телефон': d['Телефон'] || row.phone || '',
+              'Договор': d['Договор'] || row.contract || '',
+              'Статус сделки': d['Статус сделки'] || row.status || '',
+            },
+          };
+        };
+
         if (action === 'inspect_duplicates') {
           result.totalRows = allRes.rows.length;
           result.activeCount = activeCount;
@@ -804,20 +825,8 @@ export default async function handler(req: any, res: any) {
           result.groups = duplicateGroups.slice(0, 30).map(g => ({
             key: g.key,
             reason: g.reason,
-            keep: {
-              id: g.keep.id,
-              name: g.keep.name || g.keep.data?.['Имя клиента'] || 'Без имени',
-              phone: g.keep.phone || g.keep.data?.['Телефон'] || '',
-              contract: g.keep.contract || g.keep.data?.['Договор'] || '',
-              is_archived: Boolean(g.keep.is_archived),
-            },
-            duplicates: g.duplicates.map(dup => ({
-              id: dup.id,
-              name: dup.name || dup.data?.['Имя клиента'] || 'Без имени',
-              phone: dup.phone || dup.data?.['Телефон'] || '',
-              contract: dup.contract || dup.data?.['Договор'] || '',
-              is_archived: Boolean(dup.is_archived),
-            })),
+            keep: formatRowForInspect(g.keep),
+            duplicates: g.duplicates.map(formatRowForInspect),
           }));
           result.message =
             extraDuplicateRowsCount > 0
@@ -826,7 +835,7 @@ export default async function handler(req: any, res: any) {
           break;
         }
 
-        // action === 'cleanup_duplicates'
+        // action === 'cleanup_duplicates' (auto smart-merge all empty fields + photos + Chat ID)
         if (extraDuplicateRowsCount === 0) {
           result.deletedCount = 0;
           result.activeCount = activeCount;
@@ -835,24 +844,33 @@ export default async function handler(req: any, res: any) {
           break;
         }
 
+        const isEmptyVal = (v: any) =>
+          v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+
         const dbClient = await pool.connect();
         let deletedCount = 0;
         try {
           await dbClient.query('BEGIN');
           for (const g of duplicateGroups) {
             const keepRow = g.keep;
-            const mergedData = { ...(keepRow.data || {}) };
+            const mergedData: Record<string, any> = { ...(keepRow.data || {}) };
             const photoSet = new Set<string>(
               Array.isArray(mergedData.photoUrls) ? mergedData.photoUrls : []
             );
 
             for (const dup of g.duplicates) {
               const dupData = dup.data && typeof dup.data === 'object' ? dup.data : {};
-              if (!mergedData['Chat ID'] && dupData['Chat ID']) {
-                mergedData['Chat ID'] = dupData['Chat ID'];
+              // Fill any missing/empty fields in kept record from duplicate record
+              for (const [k, v] of Object.entries(dupData)) {
+                if (k === 'id' || k === 'photoUrls' || k === 'is_archived') continue;
+                if (isEmptyVal(mergedData[k]) && !isEmptyVal(v)) {
+                  mergedData[k] = v;
+                }
               }
               if (Array.isArray(dupData.photoUrls)) {
-                dupData.photoUrls.forEach((p: string) => photoSet.add(p));
+                dupData.photoUrls.forEach((p: string) => {
+                  if (p) photoSet.add(p);
+                });
               }
 
               // Reassign child references safely before deleting duplicate row
@@ -878,8 +896,22 @@ export default async function handler(req: any, res: any) {
             if (photoSet.size > 0) mergedData.photoUrls = Array.from(photoSet);
 
             await dbClient.query(
-              'UPDATE clients SET data = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
-              [JSON.stringify(mergedData), keepRow.id]
+              `UPDATE clients
+               SET contract = COALESCE($1, contract),
+                   name = COALESCE($2, name),
+                   phone = COALESCE($3, phone),
+                   status = COALESCE($4, status),
+                   data = $5,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = $6`,
+              [
+                mergedData['Договор'] || keepRow.contract,
+                mergedData['Имя клиента'] || keepRow.name,
+                mergedData['Телефон'] || keepRow.phone,
+                mergedData['Статус сделки'] || keepRow.status,
+                JSON.stringify(mergedData),
+                keepRow.id,
+              ]
             );
           }
           await dbClient.query('COMMIT');
@@ -896,7 +928,90 @@ export default async function handler(req: any, res: any) {
         result.deletedCount = deletedCount;
         result.activeCount = afterRes.rows[0]?.active_count ?? 0;
         result.archiveCount = afterRes.rows[0]?.archive_count ?? 0;
-        result.message = `Очистка завершена: удалено ${deletedCount} дублей. В базе осталось ${result.activeCount} активных и ${result.archiveCount} архивных записей.`;
+        result.message = `Очистка завершена: объединено и удалено ${deletedCount} дублей. В базе осталось ${result.activeCount} активных и ${result.archiveCount} архивных записей.`;
+        break;
+      }
+
+      case 'resolve_duplicate_group': {
+        const { keepId, deleteIds, mergedData, isArchived } = payload;
+        if (!keepId || !Array.isArray(deleteIds) || deleteIds.length === 0) {
+          throw new Error('Не указаны ID записей для объединения');
+        }
+
+        const cleanDeleteIds = deleteIds.map(String).filter((id: string) => id && id !== String(keepId));
+        if (cleanDeleteIds.length === 0) {
+          throw new Error('Список удаляемых дублей пуст');
+        }
+
+        const finalData = { ...(mergedData || {}), id: String(keepId) };
+        const archivedFlag = Boolean(isArchived);
+
+        const dbClient = await pool.connect();
+        try {
+          await dbClient.query('BEGIN');
+
+          for (const dupId of cleanDeleteIds) {
+            for (const relSql of [
+              'UPDATE storage_orders SET client_id = $1 WHERE client_id = $2',
+              'UPDATE history SET client_id = $1 WHERE client_id = $2',
+              'UPDATE messages SET client_id = $1 WHERE client_id = $2',
+            ]) {
+              await dbClient.query('SAVEPOINT sp_rel_merge');
+              try {
+                await dbClient.query(relSql, [String(keepId), dupId]);
+                await dbClient.query('RELEASE SAVEPOINT sp_rel_merge');
+              } catch {
+                await dbClient.query('ROLLBACK TO SAVEPOINT sp_rel_merge');
+              }
+            }
+
+            await dbClient.query('DELETE FROM clients WHERE id = $1', [dupId]);
+          }
+
+          await dbClient.query(
+            `UPDATE clients
+             SET contract = $1,
+                 name = $2,
+                 phone = $3,
+                 status = $4,
+                 is_archived = $5,
+                 data = $6,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $7`,
+            [
+              finalData['Договор'] || null,
+              finalData['Имя клиента'] || null,
+              finalData['Телефон'] || null,
+              finalData['Статус сделки'] || null,
+              archivedFlag,
+              JSON.stringify(finalData),
+              String(keepId),
+            ]
+          );
+
+          await dbClient.query('COMMIT');
+        } catch (txErr) {
+          await dbClient.query('ROLLBACK');
+          throw txErr;
+        } finally {
+          dbClient.release();
+        }
+
+        await logHistory(
+          pool,
+          String(keepId),
+          user,
+          'Объединение дублей',
+          `Объединены и удалены дубли: ${cleanDeleteIds.join(', ')}`
+        );
+
+        const afterRes = await pool.query(
+          'SELECT COUNT(*) FILTER (WHERE is_archived = FALSE)::int AS active_count, COUNT(*) FILTER (WHERE is_archived = TRUE)::int AS archive_count FROM clients'
+        );
+        result.deletedCount = cleanDeleteIds.length;
+        result.activeCount = afterRes.rows[0]?.active_count ?? 0;
+        result.archiveCount = afterRes.rows[0]?.archive_count ?? 0;
+        result.message = `Записи объединены, удалено дублей: ${cleanDeleteIds.length}.`;
         break;
       }
         
