@@ -1,48 +1,124 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  getSupabaseConfig, 
-  saveSupabaseConfig, 
-  testSupabaseConnection, 
-  fetchServerPublicConfig, 
-  supabaseService, 
-  isSupabaseConfigured 
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  getSupabaseConfig,
+  saveSupabaseConfig,
+  testSupabaseConnection,
+  fetchServerPublicConfig,
+  supabaseService,
+  isSupabaseConfigured,
 } from '../../services/supabaseClient';
 import { syncManager } from '../../services/syncManager';
 import { offlineStorage } from '../../services/offlineStorage';
 
+const DEFAULT_PROJECT_REF = 'jmhtmsptamohfcgsokwc';
+
 interface EnvVarStatus {
   name: string;
-  scope: 'Client (Vite)' | 'Server (Vercel)' | 'Browser (Storage)';
-  value: string;
+  scope: 'Vite' | 'Vercel' | 'Браузер';
   isSet: boolean;
   masked: string;
-  description: string;
+}
+
+/**
+ * Extracts Supabase Project URL and Publishable/Anon Key from a pasted .env block
+ * (e.g. copied from Vercel Storage Integration Settings or Supabase Connect dialog).
+ */
+function parseSupabaseEnvSnippet(raw: string): { url?: string; key?: string } | null {
+  if (!raw || (!raw.includes('\n') && !raw.includes('='))) return null;
+
+  const result: { url?: string; key?: string } = {};
+  const lines = raw.split(/\r?\n/);
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+
+    const varName = trimmed.slice(0, eqIdx).trim().toUpperCase();
+    const val = trimmed
+      .slice(eqIdx + 1)
+      .trim()
+      .replace(/^["']|["']$/g, '');
+
+    if (!val) continue;
+
+    if (
+      !result.url &&
+      (varName === 'NEXT_PUBLIC_SUPABASE_URL' ||
+        varName === 'VITE_SUPABASE_URL' ||
+        varName === 'SUPABASE_URL')
+    ) {
+      result.url = val;
+    }
+
+    if (
+      !result.key &&
+      (varName === 'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY' ||
+        varName === 'VITE_SUPABASE_PUBLISHABLE_KEY' ||
+        varName === 'SUPABASE_PUBLISHABLE_KEY' ||
+        varName === 'NEXT_PUBLIC_SUPABASE_ANON_KEY' ||
+        varName === 'VITE_SUPABASE_ANON_KEY' ||
+        varName === 'SUPABASE_ANON_KEY')
+    ) {
+      result.key = val;
+    }
+  }
+
+  // Fallback pattern match inside arbitrary pasted text
+  if (!result.url) {
+    const urlMatch = raw.match(/https:\/\/[a-z0-9-]+\.supabase\.co/i);
+    if (urlMatch) result.url = urlMatch[0];
+  }
+  if (!result.key) {
+    const pubMatch = raw.match(/sb_publishable_[A-Za-z0-9_-]+/);
+    const jwtMatch = raw.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+    if (pubMatch) result.key = pubMatch[0];
+    else if (jwtMatch) result.key = jwtMatch[0];
+  }
+
+  return result.url || result.key ? result : null;
+}
+
+function extractProjectRef(url: string): string {
+  const match = url.match(/https?:\/\/([a-z0-9-]+)\.supabase\.co/i);
+  return match?.[1] || DEFAULT_PROJECT_REF;
+}
+
+function maskValue(val: string): string {
+  if (!val) return 'Не задано';
+  if (val.length <= 12) return '••••••••';
+  if (val.startsWith('http')) {
+    try {
+      const u = new URL(val);
+      return `${u.protocol}//${u.hostname.slice(0, 8)}•••${u.hostname.slice(-11)}`;
+    } catch {
+      return `${val.slice(0, 12)}•••`;
+    }
+  }
+  return `${val.slice(0, 10)}••••${val.slice(-6)}`;
 }
 
 export const SupabaseDiagnostics: React.FC<{
   onConfigUpdated?: (url: string, key: string) => void;
+  showToast?: (message: string, type: 'success' | 'error') => void;
   className?: string;
   defaultExpanded?: boolean;
-}> = ({ onConfigUpdated, className = '', defaultExpanded = true }) => {
-  const [isExpanded, setIsExpanded] = useState(defaultExpanded);
-  const [isTesting, setIsTesting] = useState(false);
-  const [isImporting, setIsImporting] = useState(false);
-  const [isAutoDetecting, setIsAutoDetecting] = useState(false);
-  const [testResult, setTestResult] = useState<{
-    tested: boolean;
-    success: boolean;
-    message: string;
-    clientsCount?: number;
-    tablesFound?: boolean;
-  }>({
-    tested: false,
-    success: false,
-    message: '',
-  });
-
+}> = ({ onConfigUpdated, showToast, className = '' }) => {
   const [inputUrl, setInputUrl] = useState('');
   const [inputKey, setInputKey] = useState('');
+  const [showKey, setShowKey] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showManualFormInVercel, setShowManualFormInVercel] = useState(false);
+
+  const [isAutoDetecting, setIsAutoDetecting] = useState(true);
+  const [isTesting, setIsTesting] = useState(false);
+  const [isSyncingQueue, setIsSyncingQueue] = useState(false);
+  const [isRunningSetup, setIsRunningSetup] = useState(false);
+  const [isCopyingSql, setIsCopyingSql] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
   const [copiedVar, setCopiedVar] = useState<string | null>(null);
+  const [syncQueueCount, setSyncQueueCount] = useState(0);
 
   const [serverVars, setServerVars] = useState<{
     supabaseUrl?: string;
@@ -51,543 +127,592 @@ export const SupabaseDiagnostics: React.FC<{
     checked: boolean;
   }>({ checked: false });
 
-  // Load current values
-  const refreshConfig = () => {
+  const [feedback, setFeedback] = useState<{
+    type: 'success' | 'error' | 'info';
+    message: string;
+    tablesMissing?: boolean;
+  } | null>(null);
+
+  useEffect(() => {
     const cfg = getSupabaseConfig();
     setInputUrl(cfg.url || '');
     setInputKey(cfg.key || '');
-  };
 
-  useEffect(() => {
-    refreshConfig();
+    offlineStorage
+      .getPendingActions()
+      .then((items) => setSyncQueueCount(items.length))
+      .catch(() => {});
 
-    // Query server public config (e.g. if set in Vercel environment variables)
+    const unsub = syncManager.subscribe((status) => {
+      setSyncQueueCount(status.pendingCount);
+    });
+
     setIsAutoDetecting(true);
     fetchServerPublicConfig()
       .then((data) => {
         setServerVars({
           supabaseUrl: data.supabaseUrl || '',
           supabaseKey: data.supabaseKey || '',
-          hasPostgresUrl: Boolean(data.hasPostgres),
+          hasPostgresUrl: Boolean(data.hasPostgres || data.hasPostgresUrl),
           checked: true,
         });
 
-        // If local storage is empty but server has them, populate immediately
         const currentCfg = getSupabaseConfig();
         if ((!currentCfg.url || !currentCfg.key) && data.supabaseUrl && data.supabaseKey) {
           setInputUrl(data.supabaseUrl);
           setInputKey(data.supabaseKey);
           saveSupabaseConfig(data.supabaseUrl, data.supabaseKey);
-          if (onConfigUpdated) onConfigUpdated(data.supabaseUrl, data.supabaseKey);
+          onConfigUpdated?.(data.supabaseUrl, data.supabaseKey);
         }
       })
       .finally(() => setIsAutoDetecting(false));
+
+    return unsub;
   }, []);
 
-  const maskValue = (val: string): string => {
-    if (!val) return 'Не задано';
-    if (val.length <= 12) return '••••••••';
-    if (val.startsWith('http')) {
-      try {
-        const u = new URL(val);
-        return `${u.protocol}//${u.hostname.slice(0, 8)}••••${u.hostname.slice(-7)}`;
-      } catch {
-        return `${val.slice(0, 10)}••••`;
-      }
+  const projectRef = useMemo(
+    () => extractProjectRef(inputUrl || serverVars.supabaseUrl || ''),
+    [inputUrl, serverVars.supabaseUrl]
+  );
+
+  const supabaseApiUrl = `https://supabase.com/dashboard/project/${projectRef}/settings/api`;
+  const supabaseSqlUrl = `https://supabase.com/dashboard/project/${projectRef}/sql/new`;
+
+  const hasVercelPostgres = Boolean(serverVars.hasPostgresUrl);
+  const hasDirectConfig = isSupabaseConfigured() || Boolean(inputUrl.trim() && inputKey.trim());
+  const isConnected = hasVercelPostgres || hasDirectConfig;
+
+  const notify = (msg: string, type: 'success' | 'error') => {
+    setFeedback({ type, message: msg });
+    showToast?.(msg, type);
+  };
+
+  const handleSmartPaste = (e: React.ClipboardEvent<HTMLInputElement>, target: 'url' | 'key') => {
+    const pasted = e.clipboardData.getData('text');
+    const parsed = parseSupabaseEnvSnippet(pasted);
+    if (parsed && (parsed.url || parsed.key)) {
+      e.preventDefault();
+      if (parsed.url) setInputUrl(parsed.url);
+      if (parsed.key) setInputKey(parsed.key);
+      setFeedback({
+        type: 'info',
+        message:
+          parsed.url && parsed.key
+            ? 'Оба поля заполнены автоматически из вставленного фрагмента .env. Нажмите «Подключить и синхронизировать».'
+            : `Значение ${target === 'url' ? 'URL' : 'ключа'} извлечено из .env.`,
+      });
     }
-    return `${val.slice(0, 10)}••••••••${val.slice(-6)}`;
   };
 
-  // Variable inspection list
-  const envStatuses: EnvVarStatus[] = [
-    {
-      name: 'VITE_SUPABASE_URL',
-      scope: 'Client (Vite)',
-      value: typeof import.meta !== 'undefined' ? String(import.meta.env?.VITE_SUPABASE_URL || '') : '',
-      isSet: Boolean(typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL),
-      masked: maskValue(typeof import.meta !== 'undefined' ? String(import.meta.env?.VITE_SUPABASE_URL || '') : ''),
-      description: 'URL проекта в файле .env при сборке Vite (https://<project-ref>.supabase.co)',
-    },
-    {
-      name: 'VITE_SUPABASE_ANON_KEY',
-      scope: 'Client (Vite)',
-      value: typeof import.meta !== 'undefined' ? String(import.meta.env?.VITE_SUPABASE_ANON_KEY || '') : '',
-      isSet: Boolean(typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY),
-      masked: maskValue(typeof import.meta !== 'undefined' ? String(import.meta.env?.VITE_SUPABASE_ANON_KEY || '') : ''),
-      description: 'Публичный анонимный JWT ключ anon public в сборке Vite',
-    },
-    {
-      name: 'SUPABASE_URL (или VITE_SUPABASE_URL)',
-      scope: 'Server (Vercel)',
-      value: serverVars.supabaseUrl || '',
-      isSet: Boolean(serverVars.supabaseUrl),
-      masked: maskValue(serverVars.supabaseUrl || ''),
-      description: 'Переменная окружения в панели Vercel (Project Settings ➔ Environment Variables)',
-    },
-    {
-      name: 'SUPABASE_ANON_KEY (или VITE_SUPABASE_ANON_KEY)',
-      scope: 'Server (Vercel)',
-      value: serverVars.supabaseKey || '',
-      isSet: Boolean(serverVars.supabaseKey),
-      masked: maskValue(serverVars.supabaseKey || ''),
-      description: 'Анонимный ключ в Vercel Environment Variables',
-    },
-    {
-      name: 'POSTGRES_URL',
-      scope: 'Server (Vercel)',
-      value: serverVars.hasPostgresUrl ? 'configured' : '',
-      isSet: Boolean(serverVars.hasPostgresUrl),
-      masked: serverVars.hasPostgresUrl ? 'postgres://••••:••••@aws-0-••••' : 'Не задано',
-      description: 'Прямая строка подключения к Postgres в Vercel (для пула соединений)',
-    },
-    {
-      name: 'Локальное хранилище CRM (URL + Key)',
-      scope: 'Browser (Storage)',
-      value: inputUrl && inputKey ? `${inputUrl}|${inputKey}` : '',
-      isSet: Boolean(inputUrl && inputKey),
-      masked: inputUrl && inputKey ? `${maskValue(inputUrl)} / ${maskValue(inputKey)}` : 'Не настроено',
-      description: 'Сохраненные ключи в браузере (работают прямо сейчас без пересборки проекта)',
-    },
-  ];
-
-  const handleCopy = (text: string, varName: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedVar(varName);
-    setTimeout(() => setCopiedVar(null), 2500);
-  };
-
-  const handleSaveAndTest = async () => {
+  const handleConnectAndSync = async () => {
     const cleanUrl = inputUrl.trim();
     const cleanKey = inputKey.trim();
 
     if (!cleanUrl || !cleanKey) {
-      setTestResult({
-        tested: true,
-        success: false,
-        message: 'Заполните оба поля: Project URL и API Key.',
+      setFeedback({
+        type: 'error',
+        message: 'Вставьте Project URL и Publishable / Anon Key (можно скопировать весь блок .env целиком).',
       });
       return;
     }
 
     saveSupabaseConfig(cleanUrl, cleanKey);
-    if (onConfigUpdated) onConfigUpdated(cleanUrl, cleanKey);
-
+    onConfigUpdated?.(cleanUrl, cleanKey);
     setIsTesting(true);
-    setTestResult({ tested: false, success: false, message: '' });
+    setFeedback(null);
 
     try {
       const res = await testSupabaseConnection(cleanUrl, cleanKey);
-      let finalMessage = res.message;
       if (res.success) {
+        let msg = res.message;
         const flush = await syncManager.retrySync();
         if (flush.syncedCount > 0) {
-          finalMessage = `${res.message} Автоматически отправлено из офлайн-очереди: ${flush.syncedCount}.`;
+          msg = `${msg} Отправлено из офлайн-очереди: ${flush.syncedCount}.`;
         }
+        setFeedback({ type: 'success', message: msg, tablesMissing: false });
+        showToast?.(msg, 'success');
+      } else {
+        setFeedback({
+          type: 'error',
+          message: res.message,
+          tablesMissing: res.tablesFound === false,
+        });
+        showToast?.(res.message, 'error');
       }
-      setTestResult({
-        tested: true,
-        success: res.success,
-        message: finalMessage,
-        clientsCount: res.clientsCount,
-        tablesFound: res.tablesFound,
-      });
     } catch (err: any) {
-      setTestResult({
-        tested: true,
-        success: false,
-        message: `Ошибка связи: ${err?.message || err}`,
-      });
+      notify(`Ошибка подключения: ${err?.message || err}`, 'error');
     } finally {
       setIsTesting(false);
     }
   };
 
-  const handleApplyServerVars = () => {
-    if (serverVars.supabaseUrl && serverVars.supabaseKey) {
-      setInputUrl(serverVars.supabaseUrl);
-      setInputKey(serverVars.supabaseKey);
-      saveSupabaseConfig(serverVars.supabaseUrl, serverVars.supabaseKey);
-      if (onConfigUpdated) onConfigUpdated(serverVars.supabaseUrl, serverVars.supabaseKey);
-      handleSaveAndTest();
+  const handleTestVercelConnection = async () => {
+    setIsTesting(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/crm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'testconnection' }),
+      });
+      const data = await res.json();
+      if (res.ok && data.status === 'success') {
+        notify(`Связь с базой активна (${data.message || 'PostgreSQL OK'}).`, 'success');
+      } else {
+        throw new Error(data.message || `HTTP ${res.status}`);
+      }
+    } catch (err: any) {
+      notify(`Не удалось проверить связь: ${err?.message || err}`, 'error');
+    } finally {
+      setIsTesting(false);
     }
   };
 
-  const handleImportClients = async () => {
+  const handleInitTables = async () => {
+    setIsRunningSetup(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/setup');
+      const data = await res.json();
+      if (res.ok && data.status === 'success') {
+        notify(data.message || 'Таблицы в Supabase созданы и готовы к работе.', 'success');
+      } else {
+        throw new Error(data.message || `HTTP ${res.status}`);
+      }
+    } catch (err: any) {
+      notify(`Не удалось обновить таблицы через сервер: ${err?.message || err}`, 'error');
+    } finally {
+      setIsRunningSetup(false);
+    }
+  };
+
+  const handleFlushQueue = async () => {
+    setIsSyncingQueue(true);
+    try {
+      const res = await syncManager.retrySync();
+      if (res.syncedCount > 0) {
+        notify(`Отправлено в базу: ${res.syncedCount} из очереди.`, 'success');
+      } else if (res.remainingCount === 0) {
+        notify('Очередь пуста — все данные уже в базе.', 'success');
+      } else {
+        notify(`Осталось в очереди: ${res.remainingCount}. Проверьте подключение к Supabase.`, 'error');
+      }
+    } finally {
+      setIsSyncingQueue(false);
+    }
+  };
+
+  const handleCopySql = async () => {
+    setIsCopyingSql(true);
+    try {
+      const res = await fetch('/schema.sql');
+      if (!res.ok) throw new Error('Файл schema.sql недоступен');
+      const sqlText = await res.text();
+      await navigator.clipboard.writeText(sqlText);
+      notify('SQL-схема скопирована. Вставьте её в SQL Editor и нажмите Run.', 'success');
+    } catch (err: any) {
+      notify(`Ошибка копирования SQL: ${err?.message || err}`, 'error');
+    } finally {
+      setIsCopyingSql(false);
+    }
+  };
+
+  const handleImportLocalClients = async () => {
     const cleanUrl = inputUrl.trim();
     const cleanKey = inputKey.trim();
-
     if (!cleanUrl || !cleanKey) {
-      setTestResult({
-        tested: true,
-        success: false,
-        message: 'Сначала заполните Project URL и API Key.',
-      });
+      notify('Сначала укажите Project URL и API Key.', 'error');
       return;
     }
-
     saveSupabaseConfig(cleanUrl, cleanKey);
     setIsImporting(true);
-
     try {
       const res = await supabaseService.importLocalData(cleanUrl, cleanKey);
       if (res.success) {
         await offlineStorage.clearQueue();
         await syncManager.notifyQueueChanged();
+        notify(res.message, 'success');
+      } else {
+        notify(res.message, 'error');
       }
-      setTestResult({
-        tested: true,
-        success: res.success,
-        message: res.message,
-        clientsCount: res.count,
-      });
-    } catch (e: any) {
-      setTestResult({
-        tested: true,
-        success: false,
-        message: `Ошибка загрузки: ${e?.message || e}`,
-      });
+    } catch (err: any) {
+      notify(`Ошибка переноса: ${err?.message || err}`, 'error');
     } finally {
       setIsImporting(false);
     }
   };
 
-  const isConfigured = isSupabaseConfigured() || Boolean(inputUrl && inputKey);
+  const envStatuses: EnvVarStatus[] = useMemo(() => {
+    const viteEnv = typeof import.meta !== 'undefined' ? ((import.meta as any).env || {}) : {};
+    const viteUrl = String(viteEnv.VITE_SUPABASE_URL || '');
+    const viteKey = String(viteEnv.VITE_SUPABASE_ANON_KEY || viteEnv.VITE_SUPABASE_PUBLISHABLE_KEY || '');
+
+    return [
+      {
+        name: 'POSTGRES_URL',
+        scope: 'Vercel',
+        isSet: hasVercelPostgres,
+        masked: hasVercelPostgres ? 'postgres://•••@supabase' : 'Не задано',
+      },
+      {
+        name: 'SUPABASE_URL',
+        scope: 'Vercel',
+        isSet: Boolean(serverVars.supabaseUrl),
+        masked: maskValue(serverVars.supabaseUrl || ''),
+      },
+      {
+        name: 'SUPABASE_ANON_KEY',
+        scope: 'Vercel',
+        isSet: Boolean(serverVars.supabaseKey),
+        masked: maskValue(serverVars.supabaseKey || ''),
+      },
+      {
+        name: 'VITE_SUPABASE_URL',
+        scope: 'Vite',
+        isSet: Boolean(viteUrl),
+        masked: maskValue(viteUrl),
+      },
+      {
+        name: 'VITE_SUPABASE_ANON_KEY',
+        scope: 'Vite',
+        isSet: Boolean(viteKey),
+        masked: maskValue(viteKey),
+      },
+      {
+        name: 'Ключи в браузере (Data API)',
+        scope: 'Браузер',
+        isSet: Boolean(inputUrl && inputKey),
+        masked: inputUrl && inputKey ? maskValue(inputUrl) : 'Не задано',
+      },
+    ];
+  }, [hasVercelPostgres, serverVars.supabaseUrl, serverVars.supabaseKey, inputUrl, inputKey]);
+
+  const handleCopyVarName = (name: string) => {
+    navigator.clipboard.writeText(name);
+    setCopiedVar(name);
+    setTimeout(() => setCopiedVar(null), 2000);
+  };
+
+  const statusLabel = isAutoDetecting
+    ? 'Проверка подключения...'
+    : hasVercelPostgres
+    ? 'Подключено через Vercel'
+    : hasDirectConfig
+    ? 'Подключено (Data API)'
+    : 'Локальный режим';
+
+  const statusColorClass = isAutoDetecting
+    ? 'text-gray-500 dark:text-gray-400'
+    : isConnected
+    ? 'text-emerald-600 dark:text-emerald-400'
+    : 'text-amber-600 dark:text-amber-400';
+
+  const statusDotClass = isAutoDetecting
+    ? 'bg-gray-400'
+    : isConnected
+    ? 'bg-emerald-500'
+    : 'bg-amber-500';
 
   return (
-    <div className={`rounded-2xl border transition-all duration-200 overflow-hidden shadow-sm ${
-      isConfigured 
-        ? 'border-indigo-200 dark:border-indigo-900/60 bg-gradient-to-b from-indigo-50/40 via-white to-gray-50/50 dark:from-indigo-950/20 dark:via-gray-900 dark:to-gray-900/50' 
-        : 'border-amber-300 dark:border-amber-900/60 bg-gradient-to-b from-amber-50/50 via-white to-amber-50/20 dark:from-amber-950/20 dark:via-gray-900 dark:to-gray-900/50'
-    } ${className}`}>
-      {/* Header bar */}
-      <div 
-        onClick={() => setIsExpanded(!isExpanded)}
-        className="p-4 sm:p-5 flex items-center justify-between cursor-pointer select-none border-b border-gray-100 dark:border-gray-800 hover:bg-gray-50/50 dark:hover:bg-gray-800/40 transition-colors"
-      >
-        <div className="flex items-center gap-3">
-          <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-black text-sm shrink-0 shadow-xs ${
-            isConfigured
-              ? 'bg-indigo-600 text-white ring-4 ring-indigo-100 dark:ring-indigo-950'
-              : 'bg-amber-500 text-white ring-4 ring-amber-100 dark:ring-amber-950 animate-pulse'
-          }`}>
-            ⚡️
+    <section
+      className={`bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 overflow-hidden ${className}`}
+    >
+      {/* Top Status Header */}
+      <div className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 dark:border-gray-800">
+        <div>
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <h3 className="text-base font-bold text-gray-900 dark:text-white tracking-tight">
+              База данных Supabase
+            </h3>
+            <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${statusColorClass}`}>
+              <span className={`w-2 h-2 rounded-full ${statusDotClass}`} />
+              {statusLabel}
+            </span>
           </div>
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="font-extrabold text-sm sm:text-base text-gray-900 dark:text-white">
-                Диагностика и статус подключения Supabase
-              </h3>
-              <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
-                isConfigured
-                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-              }`}>
-                {isConfigured ? 'Настроено' : 'Требуется настройка'}
-              </span>
-            </div>
-            <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-              Мониторинг переменных VITE_*, серверных секретов Vercel и прямого подключения без пароля
-            </p>
-          </div>
+          <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+            {hasVercelPostgres
+              ? 'Интеграция Vercel → Supabase активна: все изменения и офлайн-очередь сохраняются в PostgreSQL автоматически.'
+              : 'Используется официальный Supabase Data API — нужны только Project URL и публичный ключ без пароля БД.'}
+          </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        {syncQueueCount > 0 && (
           <button
             type="button"
-            className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 p-1"
+            onClick={handleFlushQueue}
+            disabled={isSyncingQueue}
+            className="self-start sm:self-auto shrink-0 inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-600 text-white transition-colors disabled:opacity-50 tabular-nums"
           >
-            <svg 
-              className={`w-5 h-5 transform transition-transform duration-200 ${isExpanded ? 'rotate-180' : ''}`} 
-              fill="none" 
-              viewBox="0 0 24 24" 
-              stroke="currentColor"
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-            </svg>
+            {isSyncingQueue ? 'Отправка...' : `Отправить очередь (${syncQueueCount})`}
           </button>
-        </div>
+        )}
       </div>
 
-      {isExpanded && (
-        <div className="p-4 sm:p-6 space-y-6">
-          {/* Quick Notice if server detected secrets */}
-          {serverVars.supabaseUrl && serverVars.supabaseKey && (!inputUrl || !inputKey) && (
-            <div className="p-3.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 flex items-center justify-between flex-wrap gap-2">
-              <div className="flex items-center gap-2 text-xs text-blue-900 dark:text-blue-200 font-medium">
-                <span className="text-base">💡</span>
-                <span>В Vercel обнаружены переменные Supabase! Нажмите кнопку, чтобы применить их в 1 клик:</span>
-              </div>
-              <button
-                type="button"
-                onClick={handleApplyServerVars}
-                className="text-xs font-bold px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white shadow-xs transition-colors"
-              >
-                Применить из Vercel
-              </button>
-            </div>
-          )}
+      {/* Main Action Area */}
+      <div className="p-5 space-y-5">
+        {/* MODE A: Automatic Vercel Integration */}
+        {hasVercelPostgres && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleInitTables}
+              disabled={isRunningSetup}
+              className="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors disabled:opacity-50"
+            >
+              {isRunningSetup ? 'Обновление таблиц...' : 'Создать / обновить таблицы'}
+            </button>
 
-          {/* TABLE: Environment Variables Status Matrix */}
-          <div>
-            <div className="flex items-center justify-between mb-2.5">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
-                Таблица статуса переменных окружения (Environment Status)
-              </h4>
-              <span className="text-[11px] text-gray-400">
-                {isAutoDetecting ? 'Проверка переменных...' : 'Все источники проверены'}
+            <button
+              type="button"
+              onClick={handleTestVercelConnection}
+              disabled={isTesting}
+              className="px-3.5 py-2 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors disabled:opacity-50"
+            >
+              {isTesting ? 'Проверка...' : 'Проверить связь'}
+            </button>
+
+            {syncQueueCount === 0 && (
+              <span className="text-xs text-gray-500 dark:text-gray-400 ml-auto">
+                Офлайн-очередь пуста
               </span>
-            </div>
-
-            <div className="overflow-x-auto rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900/80">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-gray-50 dark:bg-gray-800/60 text-gray-600 dark:text-gray-300 font-bold border-b border-gray-200 dark:border-gray-800">
-                  <tr>
-                    <th className="py-2.5 px-3">Переменная</th>
-                    <th className="py-2.5 px-3">Область видимости</th>
-                    <th className="py-2.5 px-3">Текущее состояние</th>
-                    <th className="py-2.5 px-3 text-right">Действие</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800 text-gray-700 dark:text-gray-300 font-mono">
-                  {envStatuses.map((item) => (
-                    <tr key={item.name} className="hover:bg-gray-50/50 dark:hover:bg-gray-800/30 transition-colors">
-                      <td className="py-2.5 px-3">
-                        <div className="font-bold text-gray-900 dark:text-white font-sans flex items-center gap-1.5">
-                          <span className={`w-2 h-2 rounded-full ${item.isSet ? 'bg-emerald-500' : 'bg-rose-400'}`}></span>
-                          <code>{item.name}</code>
-                        </div>
-                        <div className="text-[10px] text-gray-400 font-sans mt-0.5 max-w-sm">
-                          {item.description}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap font-sans">
-                        <span className="px-2 py-0.5 rounded-md bg-gray-100 dark:bg-gray-800 text-[10px] font-semibold text-gray-600 dark:text-gray-300 border border-gray-200 dark:border-gray-700">
-                          {item.scope}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        {item.isSet ? (
-                          <div className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
-                            <span className="text-emerald-500 font-bold">✓</span>
-                            <span className="truncate max-w-[200px]" title={item.masked}>
-                              {item.masked}
-                            </span>
-                          </div>
-                        ) : (
-                          <div className="text-rose-500 dark:text-rose-400 font-medium flex items-center gap-1">
-                            <span>✗</span>
-                            <span className="font-sans text-[11px]">Не обнаружено</span>
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 text-right whitespace-nowrap font-sans">
-                        <button
-                          type="button"
-                          onClick={() => handleCopy(item.name.split(' ')[0], item.name)}
-                          className="px-2.5 py-1 text-[11px] rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 font-semibold transition-colors"
-                        >
-                          {copiedVar === item.name ? 'Скопировано!' : 'Копировать имя'}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            )}
           </div>
+        )}
 
-          {/* Quick Connect Inputs: Live Browser Config */}
-          <div className="p-4 rounded-xl bg-gray-50/80 dark:bg-gray-800/40 border border-gray-200 dark:border-gray-800 space-y-4">
-            <div className="flex items-center justify-between flex-wrap gap-2">
-              <h4 className="font-bold text-sm text-gray-900 dark:text-white flex items-center gap-2">
-                <span>🔑</span> Быстрое сохранение ключей в CRM (Способ 2: Без пароля)
-              </h4>
-              <span className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold">
-                Сохраняется мгновенно в браузере и не требует сборки Vercel
-              </span>
+        {/* MODE B: Direct Supabase Data API (2 public fields + smart .env paste) */}
+        {(!hasVercelPostgres || showManualFormInVercel) && (
+          <div className="space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="text-xs text-gray-600 dark:text-gray-300">
+                <span className="font-semibold text-gray-900 dark:text-white">Быстрое подключение в 2 шага:</span>{' '}
+                вставьте URL и публичный ключ или просто скопируйте блок <code className="font-mono text-[11px] bg-gray-100 dark:bg-gray-800 px-1 py-0.5 rounded">.env</code> из Vercel в любое поле.
+              </div>
+              <a
+                href={supabaseApiUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="shrink-0 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+              >
+                Открыть ключи в Supabase ↗
+              </a>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
               <div>
-                <label className="block text-xs font-bold text-gray-700 dark:text-gray-300 mb-1">
+                <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1.5">
                   Project URL
                 </label>
                 <input
                   type="text"
                   value={inputUrl}
                   onChange={(e) => setInputUrl(e.target.value)}
-                  placeholder="https://xxxxxxxxxxxxxxxxxxxx.supabase.co"
-                  className="w-full text-xs font-mono p-2.5 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                  onPaste={(e) => handleSmartPaste(e, 'url')}
+                  placeholder={`https://${DEFAULT_PROJECT_REF}.supabase.co`}
+                  className="w-full text-xs font-mono px-3 py-2.5 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-950 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500"
                 />
-                <span className="text-[10px] text-gray-400 mt-1 block">
-                  Project Settings ➔ API ➔ Project URL
-                </span>
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-gray-700 dark:text-gray-300 mb-1">
-                  Project API Key (anon / public)
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-medium text-gray-700 dark:text-gray-300">
+                    Publishable / Anon Key
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowKey((prev) => !prev)}
+                    className="text-[11px] text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+                  >
+                    {showKey ? 'Скрыть' : 'Показать'}
+                  </button>
+                </div>
                 <input
-                  type="password"
+                  type={showKey ? 'text' : 'password'}
                   value={inputKey}
                   onChange={(e) => setInputKey(e.target.value)}
-                  placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-                  className="w-full text-xs font-mono p-2.5 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                  onPaste={(e) => handleSmartPaste(e, 'key')}
+                  placeholder="sb_publishable_... или eyJhbGci..."
+                  className="w-full text-xs font-mono px-3 py-2.5 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-950 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500"
                 />
-                <span className="text-[10px] text-gray-400 mt-1 block">
-                  Project Settings ➔ API ➔ Project API keys (anon public)
-                </span>
               </div>
             </div>
 
-            {/* Test result banner */}
-            {testResult.tested && (
-              <div className={`p-3 rounded-xl border text-xs flex items-start gap-2.5 ${
-                testResult.success
-                  ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-                  : 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
-              }`}>
-                <span className="text-base leading-none font-bold">
-                  {testResult.success ? '✅' : '⚠️'}
-                </span>
-                <div className="flex-1">
-                  <div className="font-bold">{testResult.success ? 'Успешно' : 'Внимание'}</div>
-                  <div>{testResult.message}</div>
-                </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleConnectAndSync}
+                disabled={isTesting}
+                className="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors disabled:opacity-50"
+              >
+                {isTesting ? 'Подключение...' : 'Подключить и синхронизировать'}
+              </button>
+
+              {hasDirectConfig && syncQueueCount === 0 && (
+                <button
+                  type="button"
+                  onClick={handleFlushQueue}
+                  disabled={isSyncingQueue}
+                  className="px-3.5 py-2 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors disabled:opacity-50"
+                >
+                  {isSyncingQueue ? 'Синхронизация...' : 'Синхронизировать'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Inline Feedback Banner */}
+        {feedback && (
+          <div
+            className={`px-3.5 py-3 rounded-lg border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+              feedback.type === 'success'
+                ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-200'
+                : feedback.type === 'info'
+                ? 'bg-blue-50/70 dark:bg-blue-950/30 border-blue-200 dark:border-blue-900 text-blue-800 dark:text-blue-200'
+                : 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-200'
+            }`}
+          >
+            <span>{feedback.message}</span>
+            {feedback.tablesMissing && (
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCopySql}
+                  disabled={isCopyingSql}
+                  className="px-2.5 py-1.5 rounded-md bg-white dark:bg-gray-900 border border-current font-semibold hover:opacity-80 transition-opacity"
+                >
+                  {isCopyingSql ? 'Копирование...' : 'Скопировать SQL'}
+                </button>
+                <a
+                  href={supabaseSqlUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2.5 py-1.5 rounded-md bg-indigo-600 text-white font-semibold hover:bg-indigo-700 transition-colors"
+                >
+                  Открыть SQL Editor ↗
+                </a>
               </div>
             )}
+          </div>
+        )}
+      </div>
 
-            {/* Action buttons */}
-            <div className="flex flex-wrap items-center gap-2 pt-1">
+      {/* Collapsible Advanced Diagnostics & Migration */}
+      <div className="border-t border-gray-100 dark:border-gray-800">
+        <button
+          type="button"
+          onClick={() => setShowAdvanced((prev) => !prev)}
+          className="w-full px-5 py-3 flex items-center justify-between text-xs font-medium text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200 hover:bg-gray-50/70 dark:hover:bg-gray-800/40 transition-colors"
+        >
+          <span>Диагностика переменных, SQL-схема и перенос данных</span>
+          <svg
+            className={`w-4 h-4 transition-transform duration-150 ${showAdvanced ? 'rotate-180' : ''}`}
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+            strokeWidth={2}
+          >
+            <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
+          </svg>
+        </button>
+
+        {showAdvanced && (
+          <div className="px-5 pb-5 pt-2 space-y-4 border-t border-gray-100 dark:border-gray-800 bg-gray-50/40 dark:bg-gray-950/30">
+            {/* Compact Env Matrix */}
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-gray-200 dark:border-gray-800 text-gray-500 dark:text-gray-400">
+                    <th className="py-2 pr-3 font-medium">Переменная</th>
+                    <th className="py-2 px-3 font-medium">Источник</th>
+                    <th className="py-2 px-3 font-medium">Статус</th>
+                    <th className="py-2 pl-3 text-right font-medium">Имя</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100 dark:divide-gray-800/80">
+                  {envStatuses.map((item) => (
+                    <tr key={item.name}>
+                      <td className="py-2 pr-3 font-mono text-[11px] text-gray-900 dark:text-gray-100">
+                        {item.name}
+                      </td>
+                      <td className="py-2 px-3 text-gray-500 dark:text-gray-400">{item.scope}</td>
+                      <td className="py-2 px-3 font-mono text-[11px] tabular-nums">
+                        <span
+                          className={
+                            item.isSet
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-gray-400 dark:text-gray-500'
+                          }
+                        >
+                          {item.isSet ? item.masked : 'Не задано'}
+                        </span>
+                      </td>
+                      <td className="py-2 pl-3 text-right">
+                        {item.scope !== 'Браузер' && (
+                          <button
+                            type="button"
+                            onClick={() => handleCopyVarName(item.name)}
+                            className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+                          >
+                            {copiedVar === item.name ? 'Скопировано' : 'Копировать'}
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Maintenance Actions */}
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-200/70 dark:border-gray-800">
               <button
                 type="button"
-                onClick={handleSaveAndTest}
-                disabled={isTesting}
-                className="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                onClick={handleCopySql}
+                disabled={isCopyingSql}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
               >
-                {isTesting ? (
-                  <>
-                    <svg className="w-3.5 h-3.5 animate-spin" viewBox="0 0 24 24" fill="none">
-                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
-                    </svg>
-                    <span>Проверка связи...</span>
-                  </>
-                ) : (
-                  <>
-                    <span>⚡️</span>
-                    <span>Сохранить и проверить подключение</span>
-                  </>
-                )}
+                {isCopyingSql ? 'Копирование...' : 'Скопировать SQL-схему'}
               </button>
 
-              <button
-                type="button"
-                onClick={handleImportClients}
-                disabled={isImporting}
-                className="px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors flex items-center gap-1.5 disabled:opacity-50"
+              <a
+                href={supabaseSqlUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-1.5 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
               >
-                {isImporting ? (
-                  <>
-                    <svg className="w-3.5 h-3.5 animate-spin" viewBox="0 0 24 24" fill="none">
-                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
-                    </svg>
-                    <span>Загрузка...</span>
-                  </>
-                ) : (
-                  <>
-                    <span>🚀</span>
-                    <span>Загрузить 27 клиентов в Supabase в 1 клик</span>
-                  </>
-                )}
-              </button>
+                SQL Editor ↗
+              </a>
 
               <a
                 href="/schema.sql"
                 download="schema.sql"
-                className="px-3 py-2 rounded-xl text-xs font-semibold border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors"
+                className="px-3 py-1.5 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
               >
                 Скачать schema.sql
               </a>
+
+              <button
+                type="button"
+                onClick={handleImportLocalClients}
+                disabled={isImporting}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-gray-900 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 transition-colors disabled:opacity-50"
+              >
+                {isImporting ? 'Перенос...' : 'Перенести локальных клиентов в Supabase'}
+              </button>
+
+              {hasVercelPostgres && (
+                <button
+                  type="button"
+                  onClick={() => setShowManualFormInVercel((prev) => !prev)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200 ml-auto"
+                >
+                  {showManualFormInVercel ? 'Скрыть поля Data API' : 'Ввести ключи Data API вручную'}
+                </button>
+              )}
             </div>
           </div>
-
-          {/* STEP-BY-STEP CONNECT GUIDE WITH DIRECT LINKS */}
-          <div className="space-y-3">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 flex items-center gap-2">
-              <span>📖</span> Пошаговая инструкция подключения (Connect Guide)
-            </h4>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {/* Step 1 */}
-              <div className="p-3.5 rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900/60 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="w-6 h-6 rounded-lg bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 font-black text-xs flex items-center justify-center">
-                    1
-                  </span>
-                  <a
-                    href="https://supabase.com/dashboard/projects"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1"
-                  >
-                    <span>Панель Supabase</span>
-                    <span>↗</span>
-                  </a>
-                </div>
-                <div className="font-bold text-xs text-gray-900 dark:text-white">
-                  Откройте ваш проект
-                </div>
-                <p className="text-[11px] text-gray-500 dark:text-gray-400 leading-relaxed">
-                  Войдите на <a href="https://supabase.com/dashboard/projects" target="_blank" rel="noopener noreferrer" className="text-indigo-600 underline">supabase.com/dashboard</a> (через Google или Email) и выберите ваш проект.
-                </p>
-              </div>
-
-              {/* Step 2 */}
-              <div className="p-3.5 rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900/60 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="w-6 h-6 rounded-lg bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 font-black text-xs flex items-center justify-center">
-                    2
-                  </span>
-                  <span className="text-[10px] uppercase font-bold text-gray-400">Settings ➔ API</span>
-                </div>
-                <div className="font-bold text-xs text-gray-900 dark:text-white">
-                  Скопируйте URL и Anon Key
-                </div>
-                <p className="text-[11px] text-gray-500 dark:text-gray-400 leading-relaxed">
-                  Перейдите в <b>Project Settings ➔ API</b>. Скопируйте <b>Project URL</b> и <b>Project API keys (anon public)</b> и вставьте в поля выше.
-                </p>
-              </div>
-
-              {/* Step 3 */}
-              <div className="p-3.5 rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900/60 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="w-6 h-6 rounded-lg bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 font-black text-xs flex items-center justify-center">
-                    3
-                  </span>
-                  <a
-                    href="https://supabase.com/dashboard/project/_/sql/new"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1"
-                  >
-                    <span>SQL Editor</span>
-                    <span>↗</span>
-                  </a>
-                </div>
-                <div className="font-bold text-xs text-gray-900 dark:text-white">
-                  Создайте таблицы в 1 клик
-                </div>
-                <p className="text-[11px] text-gray-500 dark:text-gray-400 leading-relaxed">
-                  В Supabase откройте <b>SQL Editor ➔ New query</b>, вставьте SQL-схему (кнопка «Скопировать SQL-схему») и нажмите <b>Run</b>. Затем нажмите зеленую кнопку «Загрузить 27 клиентов».
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+        )}
+      </div>
+    </section>
   );
 };

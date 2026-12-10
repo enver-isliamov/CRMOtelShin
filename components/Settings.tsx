@@ -8,16 +8,12 @@ import { VisualEditor } from './ui/VisualEditor';
 import { ToastContainer } from './ui/Toast';
 import { ThemeSwitcher } from './ui/ThemeSwitcher';
 import { CRM_CODE, ROUTER_CODE, BOT_CODE } from '../data/gas-scripts';
-import { offlineStorage } from '../services/offlineStorage';
-import { syncManager } from '../services/syncManager';
-import { testSupabaseConnection, supabaseService, saveSupabaseConfig, fetchServerPublicConfig } from '../services/supabaseClient';
 import { SupabaseDiagnostics } from './ui/SupabaseDiagnostics';
 
 // --- Icons ---
 const ChevronDownIcon = () => <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5" /></svg>;
 const ChevronUpIcon = () => <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M4.5 15.75l7.5-7.5 7.5 7.5" /></svg>;
 const CopyIcon = () => <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 011.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 00-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 01-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 00-3.375-3.375h-1.5a1.125 1.125 0 01-1.125-1.125v-1.5a3.375 3.375 0 00-3.375-3.375H9.75" /></svg>;
-const ServerIcon = () => <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M5.121 17.804A13.937 13.937 0 0112 16c2.5 0 4.847.655 6.879 1.804M15 10a3 3 0 11-6 0 3 3 0 016 0zm6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>;
 const CloudIcon = () => <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M3 15a4 4 0 004 4h9a5 5 0 10-.1-9.999 5.002 5.002 0 10-9.78 2.096A4.001 4.001 0 003 15z" /></svg>;
 const ArrowPathIcon = () => <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0011.664 0l3.18-3.185m-3.18-3.183l-3.182-3.182a8.25 8.25 0 00-11.664 0l-3.18 3.185" /></svg>;
 const BotIcon = () => <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h.01M15 9h.01M9 15h6" /></svg>;
@@ -81,188 +77,7 @@ const GeneralSettingsTab: React.FC<{
     onChange: (field: keyof SettingsType, value: any) => void,
     showToast: (message: string, type: 'success' | 'error') => void;
 }> = ({ settings, onChange, showToast }) => {
-    const [isTesting, setIsTesting] = useState(false);
     const [isUpdatingWebhook, setIsUpdatingWebhook] = useState(false);
-    const [isCopyingSql, setIsCopyingSql] = useState(false);
-    const [isManualSyncing, setIsManualSyncing] = useState(false);
-    const [showSupabaseGuide, setShowSupabaseGuide] = useState(true);
-    const [syncQueueCount, setSyncQueueCount] = useState(0);
-
-    useEffect(() => {
-        offlineStorage.getPendingActions().then(items => setSyncQueueCount(items.length)).catch(() => {});
-        const unsub = syncManager.subscribe(status => {
-            setSyncQueueCount(status.pendingCount);
-        });
-
-        // Auto-detect public Supabase config if defined in Vercel Environment Variables
-        if (!settings.supabaseUrl || !settings.supabaseKey) {
-            fetchServerPublicConfig().then(cfg => {
-                if (cfg.supabaseUrl && !settings.supabaseUrl) {
-                    onChange('supabaseUrl', cfg.supabaseUrl);
-                }
-                if (cfg.supabaseKey && !settings.supabaseKey) {
-                    onChange('supabaseKey', cfg.supabaseKey);
-                }
-            }).catch(() => {});
-        }
-
-        return unsub;
-    }, []);
-
-    const handleCopySql = async () => {
-        setIsCopyingSql(true);
-        try {
-            const res = await fetch('/schema.sql');
-            if (!res.ok) throw new Error('Не удалось загрузить schema.sql');
-            const sqlText = await res.text();
-            await navigator.clipboard.writeText(sqlText);
-            showToast('SQL-схема скопирована в буфер обмена! Вставьте её в SQL Editor в Supabase.', 'success');
-        } catch (e: any) {
-            showToast(`Ошибка копирования: ${e.message}`, 'error');
-        } finally {
-            setIsCopyingSql(false);
-        }
-    };
-
-    const handleForceSync = async () => {
-        setIsManualSyncing(true);
-        try {
-            const res = await syncManager.retrySync();
-            if (res.syncedCount > 0) {
-                showToast(`Успешно отправлено ${res.syncedCount} отложенных действий!`, 'success');
-            } else if (res.remainingCount === 0) {
-                showToast('Все изменения уже синхронизированы с базой.', 'success');
-            } else {
-                showToast(`Не удалось синхронизировать ${res.remainingCount} действий. Проверьте интернет и POSTGRES_URL.`, 'error');
-            }
-        } finally {
-            setIsManualSyncing(false);
-        }
-    };
-
-    const [isTestingSupabaseDirect, setIsTestingSupabaseDirect] = useState(false);
-    const [isImportingDirect, setIsImportingDirect] = useState(false);
-
-    const handleTestSupabaseDirect = async () => {
-        const url = settings.supabaseUrl?.trim();
-        const key = settings.supabaseKey?.trim();
-        if (!url || !key) {
-            showToast('Укажите Project URL и API Key для проверки подключения', 'error');
-            return;
-        }
-        // Save immediately so subsequent actions and app reloads remember it
-        saveSupabaseConfig(url, key);
-        setIsTestingSupabaseDirect(true);
-        try {
-            const result = await testSupabaseConnection(url, key);
-            if (result.success) {
-                showToast(result.message, 'success');
-            } else {
-                showToast(result.message, 'error');
-            }
-        } finally {
-            setIsTestingSupabaseDirect(false);
-        }
-    };
-
-    const handleImportToSupabaseDirect = async () => {
-        const url = settings.supabaseUrl?.trim();
-        const key = settings.supabaseKey?.trim();
-        if (!url || !key) {
-            showToast('Сначала заполните Project URL и API Key', 'error');
-            return;
-        }
-        // Save immediately so subsequent actions remember it
-        saveSupabaseConfig(url, key);
-        setIsImportingDirect(true);
-        try {
-            const res = await supabaseService.importLocalData(url, key);
-            if (res.success) {
-                showToast(res.message, 'success');
-            } else {
-                showToast(res.message, 'error');
-            }
-        } catch (e: any) {
-            showToast(`Ошибка загрузки: ${e?.message || e}`, 'error');
-        } finally {
-            setIsImportingDirect(false);
-        }
-    };
-
-    const handleTestConnection = async () => {
-        if (settings.apiMode === 'VERCEL') {
-             setIsTesting(true);
-             const controller = new AbortController();
-             const timeoutId = setTimeout(() => controller.abort(), 30000);
-
-             try {
-                 const res = await fetch('/api/crm', { 
-                     method: 'POST', 
-                     headers: { 'Content-Type': 'application/json' },
-                     body: JSON.stringify({ action: 'testconnection' }),
-                     signal: controller.signal
-                 });
-                 clearTimeout(timeoutId);
-                 
-                 if (!res.ok) {
-                     if (res.status === 404) throw new Error("API еще не развернут. Дождитесь окончания сборки Vercel.");
-                     const text = await res.text();
-                     throw new Error(`Ошибка сервера (${res.status}): ${text}`);
-                 }
-
-                 const result = await res.json();
-                 if (result.status === 'success') {
-                     showToast(`Vercel OK: ${result.message}`, 'success');
-                 } else {
-                     throw new Error(result.message);
-                 }
-             } catch(e: any) {
-                 if (e.name === 'AbortError') {
-                     showToast('Тайм-аут: Сервер долго отвечает (Cold Start). Попробуйте еще раз через 10 секунд.', 'error');
-                 } else {
-                     showToast(`Ошибка Vercel: ${e.message}`, 'error');
-                 }
-             } finally {
-                 setIsTesting(false);
-             }
-             return;
-        }
-
-        if (!settings.googleSheetId) {
-            showToast('Сначала вставьте URL скрипта', 'error');
-            return;
-        }
-        setIsTesting(true);
-        try {
-            const result = await api.testConnection(settings.googleSheetId);
-            if (result.status === 'success') {
-                showToast(`Google OK! Версия: ${result.version}.`, 'success');
-            } else {
-                throw new Error(result.message || 'Неизвестная ошибка от скрипта.');
-            }
-        } catch (e: any) {
-            showToast(`Ошибка подключения: ${e.message}`, 'error');
-        } finally {
-            setIsTesting(false);
-        }
-    };
-
-    const handleUpdateSchema = async () => {
-        setIsTesting(true);
-        try {
-            const res = await fetch('/api/setup');
-            const result = await res.json();
-            if (result.status === 'success') {
-                showToast(result.message, 'success');
-            } else {
-                throw new Error(result.message);
-            }
-        } catch (e: any) {
-            showToast(`Ошибка обновления схемы: ${e.message}`, 'error');
-        } finally {
-            setIsTesting(false);
-        }
-    };
 
     const handleUpdateWebhook = async () => {
         setIsUpdatingWebhook(true);
@@ -296,8 +111,8 @@ const GeneralSettingsTab: React.FC<{
             const result = await res.json();
             if (result.status === 'success' && result.info) {
                 const info = result.info;
-                const msg = `URL: ${info.url}\nPending: ${info.pending_update_count}\nLast Error: ${info.last_error_message || 'None'}`;
-                alert(msg);
+                const msg = `Webhook: ${info.url || 'не задан'} · В очереди: ${info.pending_update_count ?? 0}${info.last_error_message ? ` · Ошибка: ${info.last_error_message}` : ''}`;
+                showToast(msg, info.last_error_message ? 'error' : 'success');
             } else {
                 throw new Error(result.message);
             }
@@ -312,7 +127,7 @@ const GeneralSettingsTab: React.FC<{
         <div className="space-y-6">
             
             {/* THEME SELECTION SECTION */}
-            <div className="bg-white dark:bg-gray-800 p-4 rounded-xl border border-gray-200 dark:border-gray-700 shadow-2xs">
+            <div className="bg-white dark:bg-gray-900 p-4 rounded-xl border border-gray-200 dark:border-gray-800">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                         <h4 className="text-sm font-bold text-gray-900 dark:text-white">Тема оформления</h4>
@@ -326,96 +141,14 @@ const GeneralSettingsTab: React.FC<{
                 </div>
             </div>
 
-            {/* DATABASE STATUS & OFFLINE SYNC */}
-            <div className="bg-white dark:bg-gray-800 p-4 sm:p-5 rounded-2xl border border-gray-200/90 dark:border-gray-700/80 shadow-2xs space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
-                        <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-400 flex items-center justify-center font-bold shrink-0">
-                            <ServerIcon />
-                        </div>
-                        <div>
-                            <h4 className="text-sm sm:text-base font-bold text-gray-900 dark:text-white">База данных и Офлайн-синхронизация</h4>
-                            <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                                Подключение к Supabase (PostgreSQL) + локальный кэш IndexedDB и PWA Service Worker
-                            </p>
-                        </div>
-                    </div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                        <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border shadow-2xs ${
-                            syncQueueCount > 0
-                                ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200 border-amber-300 dark:border-amber-800'
-                                : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                        }`}>
-                            <span className={`w-2 h-2 rounded-full ${syncQueueCount > 0 ? 'bg-amber-500 animate-ping' : 'bg-emerald-500'}`}></span>
-                            <span>{syncQueueCount > 0 ? `В очереди: ${syncQueueCount}` : 'Синхронизировано'}</span>
-                        </span>
-                    </div>
-                </div>
-
-                {/* Status metrics grid */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 rounded-xl bg-gray-50/80 dark:bg-gray-900/40 border border-gray-200/70 dark:border-gray-700/70 text-xs">
-                    <div>
-                        <span className="text-gray-400 uppercase text-[10px] font-bold tracking-wider block">Офлайн-база</span>
-                        <span className="font-semibold text-gray-800 dark:text-gray-200">IndexedDB (TireCRM_Offline_DB)</span>
-                    </div>
-                    <div>
-                        <span className="text-gray-400 uppercase text-[10px] font-bold tracking-wider block">Service Worker</span>
-                        <span className="font-semibold text-emerald-600 dark:text-emerald-400">PWA Активен (Кэш v3)</span>
-                    </div>
-                    <div>
-                        <span className="text-gray-400 uppercase text-[10px] font-bold tracking-wider block">Очередь отложенных действий</span>
-                        <span className={`font-semibold ${syncQueueCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-gray-800 dark:text-gray-200'}`}>
-                            {syncQueueCount} {syncQueueCount === 1 ? 'действие' : 'действий'}
-                        </span>
-                    </div>
-                </div>
-
-                {/* Quick actions row */}
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <Button 
-                        variant="primary" 
-                        onClick={handleForceSync} 
-                        disabled={isManualSyncing}
-                        className="text-xs !py-2 !px-3 font-bold"
-                    >
-                        {isManualSyncing ? 'Отправка...' : 'Синхронизировать сейчас (Retry)'}
-                    </Button>
-                    <Button 
-                        variant="outline" 
-                        onClick={handleTestConnection} 
-                        disabled={isTesting}
-                        className="text-xs !py-2 !px-3"
-                    >
-                        {isTesting ? 'Проверка...' : 'Проверить состояние базы'}
-                    </Button>
-                    <Button 
-                        variant="outline" 
-                        onClick={handleCopySql} 
-                        disabled={isCopyingSql}
-                        className="text-xs !py-2 !px-3 font-bold !text-indigo-600 dark:!text-indigo-400 !border-indigo-300 dark:!border-indigo-800"
-                    >
-                        {isCopyingSql ? 'Копирование...' : '📋 Скопировать SQL-схему для Supabase'}
-                    </Button>
-                    <Button 
-                        variant="outline" 
-                        onClick={handleUpdateSchema} 
-                        disabled={isTesting}
-                        className="text-xs !py-2 !px-3"
-                    >
-                        {isTesting ? 'Обновление...' : 'Обновить схему SQL'}
-                    </Button>
-                </div>
-
-                {/* ADVANCED SUPABASE DIAGNOSTICS & SETUP COMPONENT */}
-                <div className="mt-4">
-                    <SupabaseDiagnostics 
-                        onConfigUpdated={(url, key) => {
-                            onChange('supabaseUrl', url);
-                            onChange('supabaseKey', key);
-                        }}
-                    />
-                </div>
-            </div>
+            {/* UNIFIED SUPABASE CONNECTION & SYNC */}
+            <SupabaseDiagnostics
+                showToast={showToast}
+                onConfigUpdated={(url, key) => {
+                    onChange('supabaseUrl', url);
+                    onChange('supabaseKey', key);
+                }}
+            />
 
                     <div className="p-4 bg-gray-50 dark:bg-gray-800/50 rounded-lg border border-gray-200 dark:border-gray-700">
                         <h4 className="text-sm font-bold text-gray-900 dark:text-white mb-2">Время отправки уведомлений</h4>
