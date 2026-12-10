@@ -7,6 +7,7 @@ import {
   supabaseService,
   isSupabaseConfigured,
 } from '../../services/supabaseClient';
+import { LocalCRMStorage } from '../../services/api';
 import { syncManager } from '../../services/syncManager';
 import { offlineStorage } from '../../services/offlineStorage';
 
@@ -16,6 +17,7 @@ interface EnvVarStatus {
   name: string;
   scope: 'Vite' | 'Vercel' | 'Браузер';
   isSet: boolean;
+  optionalViaVercel?: boolean;
   masked: string;
 }
 
@@ -65,7 +67,6 @@ function parseSupabaseEnvSnippet(raw: string): { url?: string; key?: string } | 
     }
   }
 
-  // Fallback pattern match inside arbitrary pasted text
   if (!result.url) {
     const urlMatch = raw.match(/https:\/\/[a-z0-9-]+\.supabase\.co/i);
     if (urlMatch) result.url = urlMatch[0];
@@ -120,6 +121,13 @@ export const SupabaseDiagnostics: React.FC<{
   const [copiedVar, setCopiedVar] = useState<string | null>(null);
   const [syncQueueCount, setSyncQueueCount] = useState(0);
 
+  const [dbStats, setDbStats] = useState<{
+    checked: boolean;
+    activeCount?: number;
+    archiveCount?: number;
+    tablesFound?: boolean;
+  }>({ checked: false });
+
   const [serverVars, setServerVars] = useState<{
     supabaseUrl?: string;
     supabaseKey?: string;
@@ -132,6 +140,39 @@ export const SupabaseDiagnostics: React.FC<{
     message: string;
     tablesMissing?: boolean;
   } | null>(null);
+
+  const probeServerDbStats = async (silent: boolean = true) => {
+    try {
+      const res = await fetch('/api/crm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'testconnection' }),
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data.status === 'success') {
+        const stats = {
+          checked: true,
+          activeCount: typeof data.clientsCount === 'number' ? data.clientsCount : undefined,
+          archiveCount: typeof data.archiveCount === 'number' ? data.archiveCount : undefined,
+          tablesFound: data.tablesFound !== false,
+        };
+        setDbStats(stats);
+        if (!silent) {
+          notify(data.message || 'Связь с базой PostgreSQL активна.', 'success');
+        }
+        return data;
+      }
+      if (!silent) {
+        notify(data.message || 'Не удалось проверить подключение к базе.', 'error');
+      }
+    } catch (err: any) {
+      if (!silent) {
+        notify(`Не удалось проверить связь: ${err?.message || err}`, 'error');
+      }
+    }
+    return null;
+  };
 
   useEffect(() => {
     const cfg = getSupabaseConfig();
@@ -149,11 +190,12 @@ export const SupabaseDiagnostics: React.FC<{
 
     setIsAutoDetecting(true);
     fetchServerPublicConfig()
-      .then((data) => {
+      .then(async (data) => {
+        const hasPg = Boolean(data.hasPostgres || data.hasPostgresUrl);
         setServerVars({
           supabaseUrl: data.supabaseUrl || '',
           supabaseKey: data.supabaseKey || '',
-          hasPostgresUrl: Boolean(data.hasPostgres || data.hasPostgresUrl),
+          hasPostgresUrl: hasPg,
           checked: true,
         });
 
@@ -163,6 +205,10 @@ export const SupabaseDiagnostics: React.FC<{
           setInputKey(data.supabaseKey);
           saveSupabaseConfig(data.supabaseUrl, data.supabaseKey);
           onConfigUpdated?.(data.supabaseUrl, data.supabaseKey);
+        }
+
+        if (hasPg) {
+          await probeServerDbStats(true);
         }
       })
       .finally(() => setIsAutoDetecting(false));
@@ -250,19 +296,7 @@ export const SupabaseDiagnostics: React.FC<{
     setIsTesting(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/crm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'testconnection' }),
-      });
-      const data = await res.json();
-      if (res.ok && data.status === 'success') {
-        notify(`Связь с базой активна (${data.message || 'PostgreSQL OK'}).`, 'success');
-      } else {
-        throw new Error(data.message || `HTTP ${res.status}`);
-      }
-    } catch (err: any) {
-      notify(`Не удалось проверить связь: ${err?.message || err}`, 'error');
+      await probeServerDbStats(false);
     } finally {
       setIsTesting(false);
     }
@@ -276,6 +310,7 @@ export const SupabaseDiagnostics: React.FC<{
       const data = await res.json();
       if (res.ok && data.status === 'success') {
         notify(data.message || 'Таблицы в Supabase созданы и готовы к работе.', 'success');
+        await probeServerDbStats(true);
       } else {
         throw new Error(data.message || `HTTP ${res.status}`);
       }
@@ -292,6 +327,7 @@ export const SupabaseDiagnostics: React.FC<{
       const res = await syncManager.retrySync();
       if (res.syncedCount > 0) {
         notify(`Отправлено в базу: ${res.syncedCount} из очереди.`, 'success');
+        if (hasVercelPostgres) await probeServerDbStats(true);
       } else if (res.remainingCount === 0) {
         notify('Очередь пуста — все данные уже в базе.', 'success');
       } else {
@@ -317,16 +353,71 @@ export const SupabaseDiagnostics: React.FC<{
     }
   };
 
+  /**
+   * Imports local clients, archive, masters, and templates into Supabase.
+   * BEST PRACTICE: On Vercel (when POSTGRES_URL is connected), routes through
+   * server-side `/api/crm` so Supabase RLS stays securely enabled without blocking writes.
+   */
   const handleImportLocalClients = async () => {
-    const cleanUrl = inputUrl.trim();
-    const cleanKey = inputKey.trim();
-    if (!cleanUrl || !cleanKey) {
-      notify('Сначала укажите Project URL и API Key.', 'error');
-      return;
-    }
-    saveSupabaseConfig(cleanUrl, cleanKey);
     setIsImporting(true);
+    setFeedback(null);
+
     try {
+      if (hasVercelPostgres) {
+        let active = LocalCRMStorage.getClients();
+        let archive = LocalCRMStorage.getArchive();
+        const masters = LocalCRMStorage.getMasters();
+        const templates = LocalCRMStorage.getTemplates();
+
+        if (!active || active.length === 0) {
+          try {
+            active = await offlineStorage.getCachedClients();
+            archive = await offlineStorage.getCachedArchive();
+          } catch {}
+        }
+
+        if (active.length === 0 && archive.length === 0) {
+          notify('Локальная база пуста — нечего переносить.', 'success');
+          return;
+        }
+
+        const res = await fetch('/api/crm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'import',
+            clients: active,
+            archive,
+            masters,
+            templates,
+            user: 'Admin',
+          }),
+        });
+
+        const data = await res.json();
+        if (!res.ok || data.status !== 'success') {
+          throw new Error(data.message || `Ошибка сервера (HTTP ${res.status})`);
+        }
+
+        await offlineStorage.clearQueue();
+        await syncManager.notifyQueueChanged();
+        await probeServerDbStats(true);
+        notify(
+          data.message ||
+            `Перенесено в Supabase через сервер: ${active.length} активных и ${archive.length} архивных записей.`,
+          'success'
+        );
+        return;
+      }
+
+      // Direct browser Data API fallback (when running outside Vercel without POSTGRES_URL)
+      const cleanUrl = inputUrl.trim();
+      const cleanKey = inputKey.trim();
+      if (!cleanUrl || !cleanKey) {
+        notify('Сначала укажите Project URL и API Key.', 'error');
+        return;
+      }
+      saveSupabaseConfig(cleanUrl, cleanKey);
       const res = await supabaseService.importLocalData(cleanUrl, cleanKey);
       if (res.success) {
         await offlineStorage.clearQueue();
@@ -358,30 +449,35 @@ export const SupabaseDiagnostics: React.FC<{
         name: 'SUPABASE_URL',
         scope: 'Vercel',
         isSet: Boolean(serverVars.supabaseUrl),
+        optionalViaVercel: hasVercelPostgres,
         masked: maskValue(serverVars.supabaseUrl || ''),
       },
       {
         name: 'SUPABASE_ANON_KEY',
         scope: 'Vercel',
         isSet: Boolean(serverVars.supabaseKey),
+        optionalViaVercel: hasVercelPostgres,
         masked: maskValue(serverVars.supabaseKey || ''),
       },
       {
         name: 'VITE_SUPABASE_URL',
         scope: 'Vite',
         isSet: Boolean(viteUrl),
+        optionalViaVercel: hasVercelPostgres,
         masked: maskValue(viteUrl),
       },
       {
         name: 'VITE_SUPABASE_ANON_KEY',
         scope: 'Vite',
         isSet: Boolean(viteKey),
+        optionalViaVercel: hasVercelPostgres,
         masked: maskValue(viteKey),
       },
       {
         name: 'Ключи в браузере (Data API)',
         scope: 'Браузер',
         isSet: Boolean(inputUrl && inputKey),
+        optionalViaVercel: hasVercelPostgres,
         masked: inputUrl && inputKey ? maskValue(inputUrl) : 'Не задано',
       },
     ];
@@ -413,6 +509,13 @@ export const SupabaseDiagnostics: React.FC<{
     ? 'bg-emerald-500'
     : 'bg-amber-500';
 
+  const dbIsEmptyOnVercel =
+    hasVercelPostgres &&
+    dbStats.checked &&
+    dbStats.tablesFound !== false &&
+    (dbStats.activeCount ?? 0) === 0 &&
+    (dbStats.archiveCount ?? 0) === 0;
+
   return (
     <section
       className={`bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 overflow-hidden ${className}`}
@@ -428,10 +531,16 @@ export const SupabaseDiagnostics: React.FC<{
               <span className={`w-2 h-2 rounded-full ${statusDotClass}`} />
               {statusLabel}
             </span>
+            {hasVercelPostgres && dbStats.checked && dbStats.tablesFound !== false && (
+              <span className="text-xs text-gray-500 dark:text-gray-400 tabular-nums">
+                · В базе: <strong className="text-gray-800 dark:text-gray-200">{dbStats.activeCount ?? 0}</strong> активных,{' '}
+                <strong className="text-gray-800 dark:text-gray-200">{dbStats.archiveCount ?? 0}</strong> в архиве
+              </span>
+            )}
           </div>
           <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
             {hasVercelPostgres
-              ? 'Интеграция Vercel → Supabase активна: все изменения и офлайн-очередь сохраняются в PostgreSQL автоматически.'
+              ? 'Сервер Vercel подключён к вашей базе Supabase напрямую (через POSTGRES_URL) — вводить ключи вручную и отключать RLS не нужно.'
               : 'Используется официальный Supabase Data API — нужны только Project URL и публичный ключ без пароля БД.'}
           </p>
         </div>
@@ -452,40 +561,56 @@ export const SupabaseDiagnostics: React.FC<{
       <div className="p-5 space-y-5">
         {/* MODE A: Automatic Vercel Integration */}
         {hasVercelPostgres && (
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={handleInitTables}
-              disabled={isRunningSetup}
-              className="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors disabled:opacity-50"
-            >
-              {isRunningSetup ? 'Обновление таблиц...' : 'Создать / обновить таблицы'}
-            </button>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleImportLocalClients}
+                disabled={isImporting}
+                className={`px-4 py-2 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50 ${
+                  dbIsEmptyOnVercel
+                    ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                    : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                }`}
+              >
+                {isImporting ? 'Перенос в базу...' : 'Перенести локальных клиентов в Supabase'}
+              </button>
 
-            <button
-              type="button"
-              onClick={handleTestVercelConnection}
-              disabled={isTesting}
-              className="px-3.5 py-2 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors disabled:opacity-50"
-            >
-              {isTesting ? 'Проверка...' : 'Проверить связь'}
-            </button>
+              <button
+                type="button"
+                onClick={handleInitTables}
+                disabled={isRunningSetup}
+                className="px-3.5 py-2 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors disabled:opacity-50"
+              >
+                {isRunningSetup ? 'Обновление таблиц...' : 'Проверить / обновить таблицы'}
+              </button>
 
-            {syncQueueCount === 0 && (
-              <span className="text-xs text-gray-500 dark:text-gray-400 ml-auto">
-                Офлайн-очередь пуста
-              </span>
-            )}
+              <button
+                type="button"
+                onClick={handleTestVercelConnection}
+                disabled={isTesting}
+                className="px-3.5 py-2 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors disabled:opacity-50"
+              >
+                {isTesting ? 'Проверка...' : 'Проверить связь'}
+              </button>
+
+              {syncQueueCount === 0 && (
+                <span className="text-xs text-gray-500 dark:text-gray-400 ml-auto">
+                  Офлайн-очередь пуста
+                </span>
+              )}
+            </div>
           </div>
         )}
 
-        {/* MODE B: Direct Supabase Data API (2 public fields + smart .env paste) */}
+        {/* MODE B: Direct Supabase Data API (only when Vercel Postgres is NOT present, or explicitly opened) */}
         {(!hasVercelPostgres || showManualFormInVercel) && (
           <div className="space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="text-xs text-gray-600 dark:text-gray-300">
                 <span className="font-semibold text-gray-900 dark:text-white">Быстрое подключение в 2 шага:</span>{' '}
-                вставьте URL и публичный ключ или просто скопируйте блок <code className="font-mono text-[11px] bg-gray-100 dark:bg-gray-800 px-1 py-0.5 rounded">.env</code> из Vercel в любое поле.
+                вставьте URL и публичный ключ или просто скопируйте блок{' '}
+                <code className="font-mono text-[11px] bg-gray-100 dark:bg-gray-800 px-1 py-0.5 rounded">.env</code> из Vercel в любое поле.
               </div>
               <a
                 href={supabaseApiUrl}
@@ -643,7 +768,11 @@ export const SupabaseDiagnostics: React.FC<{
                               : 'text-gray-400 dark:text-gray-500'
                           }
                         >
-                          {item.isSet ? item.masked : 'Не задано'}
+                          {item.isSet
+                            ? item.masked
+                            : item.optionalViaVercel
+                            ? 'Не требуется (через Vercel)'
+                            : 'Не задано'}
                         </span>
                       </td>
                       <td className="py-2 pl-3 text-right">
@@ -691,14 +820,16 @@ export const SupabaseDiagnostics: React.FC<{
                 Скачать schema.sql
               </a>
 
-              <button
-                type="button"
-                onClick={handleImportLocalClients}
-                disabled={isImporting}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-gray-900 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 transition-colors disabled:opacity-50"
-              >
-                {isImporting ? 'Перенос...' : 'Перенести локальных клиентов в Supabase'}
-              </button>
+              {!hasVercelPostgres && (
+                <button
+                  type="button"
+                  onClick={handleImportLocalClients}
+                  disabled={isImporting}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-gray-900 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 transition-colors disabled:opacity-50"
+                >
+                  {isImporting ? 'Перенос...' : 'Перенести локальных клиентов в Supabase'}
+                </button>
+              )}
 
               {hasVercelPostgres && (
                 <button

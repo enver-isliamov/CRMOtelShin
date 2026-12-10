@@ -180,6 +180,13 @@ export async function testSupabaseConnection(overrideUrl?: string, overrideKey?:
           message: 'Подключение к Supabase успешно, но таблицы еще не созданы! Скопируйте SQL-схему и запустите её в SQL Editor.',
         };
       }
+      if (error.code === '42501' || error.message.toLowerCase().includes('row-level security')) {
+        return {
+          success: false,
+          tablesFound: true,
+          message: 'Таблицы существуют, но в Supabase включена защита RLS — прямой доступ из браузера по публичному ключу запрещён. Используйте подключение через сервер Vercel (POSTGRES_URL).',
+        };
+      }
       return {
         success: false,
         message: `Ошибка Supabase: ${error.message} (код: ${error.code || error.hint || 'UNKNOWN'})`,
@@ -597,10 +604,14 @@ export const supabaseService = {
       };
     } catch (err: any) {
       console.error('[Supabase] importLocalData failed:', err);
+      const rawMsg = String(err?.message || err || '');
+      const isRlsError = err?.code === '42501' || rawMsg.toLowerCase().includes('row-level security');
       return {
         success: false,
         count: 0,
-        message: `Ошибка импорта в Supabase: ${err?.message || err}. Проверьте, созданы ли таблицы clients и storage_orders через SQL Editor.`,
+        message: isRlsError
+          ? 'В Supabase включена защита RLS для таблицы clients — браузер по публичному ключу (anon) не может писать напрямую. На Vercel перенос автоматически выполняется через защищённый сервер (POSTGRES_URL), ручные ключи не нужны.'
+          : `Ошибка импорта в Supabase: ${rawMsg}. Проверьте, созданы ли таблицы clients и storage_orders через SQL Editor.`,
       };
     }
   },

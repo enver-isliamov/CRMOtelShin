@@ -195,11 +195,31 @@ export default async function handler(req: any, res: any) {
   
   try {
     switch (action) {
-      case 'testconnection':
+      case 'testconnection': {
         const dbRes = await pool.query('SELECT NOW() as now, current_database() as db');
-        result.message = "Соединение с Vercel Postgres успешно!";
+        let activeCount = 0;
+        let archiveCount = 0;
+        let tablesFound = true;
+        try {
+          const countRes = await pool.query(
+            'SELECT COUNT(*) FILTER (WHERE is_archived = FALSE)::int AS active_count, COUNT(*) FILTER (WHERE is_archived = TRUE)::int AS archive_count FROM clients'
+          );
+          activeCount = countRes.rows[0]?.active_count ?? 0;
+          archiveCount = countRes.rows[0]?.archive_count ?? 0;
+        } catch (tblErr: any) {
+          if (tblErr?.code === '42P01') {
+            tablesFound = false;
+          }
+        }
+        result.message = tablesFound
+          ? `Подключение к Supabase PostgreSQL активно (в базе: ${activeCount} активных, ${archiveCount} в архиве).`
+          : 'Подключение к PostgreSQL есть, но таблицы еще не созданы. Нажмите «Создать / обновить таблицы».';
         result.details = `Database: ${dbRes.rows[0].db}, Server Time: ${dbRes.rows[0].now}`;
+        result.clientsCount = activeCount;
+        result.archiveCount = archiveCount;
+        result.tablesFound = tablesFound;
         break;
+      }
 
       case 'getclients':
         const clientsRes = await pool.query('SELECT data FROM clients WHERE is_archived = FALSE ORDER BY created_at DESC');
@@ -565,14 +585,18 @@ export default async function handler(req: any, res: any) {
 
         // FIX: Handle missing IDs by generating deterministic defaults to satisfy NOT NULL constraint
         // and prevent duplication on subsequent syncs by matching existing records.
+        let importedClients = 0;
+        let importedArchive = 0;
         if (payload.clients && Array.isArray(payload.clients)) {
             for (const c of payload.clients) {
                 await processClient(c, false);
+                importedClients++;
             }
         }
         if (payload.archive && Array.isArray(payload.archive)) {
             for (const c of payload.archive) {
                 await processClient(c, true);
+                importedArchive++;
             }
         }
         if (payload.masters && Array.isArray(payload.masters)) {
@@ -600,6 +624,11 @@ export default async function handler(req: any, res: any) {
                 [t['Название шаблона'], t['Содержимое (HTML)']]);
             }
         }
+
+        result.importedClients = importedClients;
+        result.importedArchive = importedArchive;
+        result.totalCount = importedClients + importedArchive;
+        result.message = `Успешно перенесено в Supabase через сервер: ${importedClients} активных и ${importedArchive} архивных записей.`;
 
         // 2. Двусторонняя синхронизация: выгружаем актуальные данные из БД Vercel и отправляем их обратно в GAS (Batch Sync)
         if (payload.googleSheetId) {
