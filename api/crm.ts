@@ -532,15 +532,31 @@ export default async function handler(req: any, res: any) {
         break;
       }
 
-      case 'import':
-        // 1. Fetch existing records to build a lookup map for deduplication
+      case 'import': {
+        // 1. Fetch existing records to build lookup maps for strict deduplication
         const existingClientsRes = await pool.query('SELECT id, contract, name, phone FROM clients');
+        const existingIds = new Set<string>();
         const clientByContract = new Map<string, string>();
-        const clientByNamePhone = new Map<string, string>();
+        const clientByNamePhoneNoContract = new Map<string, string>();
+
+        const normalizePhoneDigits = (raw: any): string => {
+            const digits = String(raw || '').replace(/\D/g, '');
+            if (digits.length === 11 && (digits.startsWith('7') || digits.startsWith('8'))) {
+                return digits.slice(1);
+            }
+            return digits;
+        };
         
         for (const row of existingClientsRes.rows) {
-            if (row.contract) clientByContract.set(String(row.contract).trim().toLowerCase(), row.id);
-            if (row.name && row.phone) clientByNamePhone.set(`${String(row.name).trim().toLowerCase()}_${String(row.phone).trim().toLowerCase()}`, row.id);
+            if (row.id) existingIds.add(String(row.id));
+            const rowContract = row.contract ? String(row.contract).trim().toLowerCase() : '';
+            const rowName = row.name ? String(row.name).trim().toLowerCase() : '';
+            const rowPhone = normalizePhoneDigits(row.phone);
+
+            if (rowContract) clientByContract.set(rowContract, row.id);
+            if (!rowContract && rowName && rowPhone) {
+                clientByNamePhoneNoContract.set(`${rowName}_${rowPhone}`, row.id);
+            }
         }
 
         const existingMastersRes = await pool.query('SELECT id, name FROM masters');
@@ -556,35 +572,53 @@ export default async function handler(req: any, res: any) {
             return `${prefix}_${hash}`;
         };
 
+        let addedCount = 0;
+        let updatedCount = 0;
+
         const processClient = async (c: any, isArchived: boolean) => {
             const contract = c['Договор'] ? String(c['Договор']).trim().toLowerCase() : '';
             const name = c['Имя клиента'] ? String(c['Имя клиента']).trim().toLowerCase() : '';
-            const phone = c['Телефон'] ? String(c['Телефон']).trim().toLowerCase() : '';
+            const phoneNorm = normalizePhoneDigits(c['Телефон']);
+            const rawId = c.id ? String(c.id).trim() : '';
             
-            // PRIORITY: Match by Contract, then by Name+Phone, then fallback to provided ID or generate new
+            // PRIORITY:
+            // 1. Existing record with exact same ID
+            // 2. Existing record with exact same contract number
+            // 3. If no contract number, existing contract-less record with same name + normalized phone
+            // 4. Otherwise use provided ID or deterministic hash ID
             let clientId = '';
-            if (contract && clientByContract.has(contract)) {
+            if (rawId && existingIds.has(rawId)) {
+                clientId = rawId;
+            } else if (contract && clientByContract.has(contract)) {
                 clientId = clientByContract.get(contract)!;
-            } else if (name && phone && clientByNamePhone.has(`${name}_${phone}`)) {
-                clientId = clientByNamePhone.get(`${name}_${phone}`)!;
-            } else if (c.id) {
-                clientId = c.id;
+            } else if (!contract && name && phoneNorm && clientByNamePhoneNoContract.has(`${name}_${phoneNorm}`)) {
+                clientId = clientByNamePhoneNoContract.get(`${name}_${phoneNorm}`)!;
+            } else if (rawId) {
+                clientId = rawId;
             } else {
                 clientId = generateDeterministicId(isArchived ? 'a' : 'c', c, ['Договор', 'Имя клиента', 'Телефон']);
             }
 
+            const alreadyExists = existingIds.has(clientId);
             const clientData = { ...c, id: clientId };
             
-            await pool.query('INSERT INTO clients (id, contract, name, phone, status, is_archived, data) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, contract = EXCLUDED.contract, name = EXCLUDED.name, phone = EXCLUDED.phone, status = EXCLUDED.status, is_archived = EXCLUDED.is_archived', 
-            [clientId, c['Договор'], c['Имя клиента'], c['Телефон'], c['Статус сделки'], isArchived, JSON.stringify(clientData)]);
+            await pool.query(
+              'INSERT INTO clients (id, contract, name, phone, status, is_archived, data) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, contract = EXCLUDED.contract, name = EXCLUDED.name, phone = EXCLUDED.phone, status = EXCLUDED.status, is_archived = EXCLUDED.is_archived, updated_at = CURRENT_TIMESTAMP',
+              [clientId, c['Договор'], c['Имя клиента'], c['Телефон'], c['Статус сделки'], isArchived, JSON.stringify(clientData)]
+            );
             
-            // Update maps so duplicates within the same import payload are handled
+            if (alreadyExists) {
+                updatedCount++;
+            } else {
+                addedCount++;
+                existingIds.add(clientId);
+            }
+
+            // Update maps so duplicates within the same import payload are also collapsed
             if (contract) clientByContract.set(contract, clientId);
-            if (name && phone) clientByNamePhone.set(`${name}_${phone}`, clientId);
+            if (!contract && name && phoneNorm) clientByNamePhoneNoContract.set(`${name}_${phoneNorm}`, clientId);
         };
 
-        // FIX: Handle missing IDs by generating deterministic defaults to satisfy NOT NULL constraint
-        // and prevent duplication on subsequent syncs by matching existing records.
         let importedClients = 0;
         let importedArchive = 0;
         if (payload.clients && Array.isArray(payload.clients)) {
@@ -627,8 +661,10 @@ export default async function handler(req: any, res: any) {
 
         result.importedClients = importedClients;
         result.importedArchive = importedArchive;
+        result.addedCount = addedCount;
+        result.updatedCount = updatedCount;
         result.totalCount = importedClients + importedArchive;
-        result.message = `Успешно перенесено в Supabase через сервер: ${importedClients} активных и ${importedArchive} архивных записей.`;
+        result.message = `Готово (без дублей): добавлено ${addedCount} новых, обновлено ${updatedCount} существующих записей.`;
 
         // 2. Двусторонняя синхронизация: выгружаем актуальные данные из БД Vercel и отправляем их обратно в GAS (Batch Sync)
         if (payload.googleSheetId) {
@@ -646,6 +682,7 @@ export default async function handler(req: any, res: any) {
             }
         }
         break;
+      }
         
       default:
         result.status = 'error';
