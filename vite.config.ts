@@ -64,10 +64,36 @@ function crmApiDevPlugin() {
 
             const hasPostgres = Boolean(
               process.env.POSTGRES_URL || 
+              process.env.POSTGRES_PRISMA_URL ||
               process.env.STOREGE_POSTGRES_URL || 
               process.env.POSTGRES_URL_NON_POOLING || 
               process.env.DATABASE_URL
             );
+
+            if (parsed && parsed.action === 'get_public_config') {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({
+                status: 'success',
+                supabaseUrl:
+                  process.env.VITE_SUPABASE_URL ||
+                  process.env.SUPABASE_URL ||
+                  process.env.NEXT_PUBLIC_SUPABASE_URL ||
+                  '',
+                supabaseKey:
+                  process.env.VITE_SUPABASE_ANON_KEY ||
+                  process.env.SUPABASE_ANON_KEY ||
+                  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+                  process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+                  process.env.SUPABASE_PUBLISHABLE_KEY ||
+                  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+                  process.env.SUPABASE_KEY ||
+                  '',
+                hasPostgres,
+                hasPostgresUrl: hasPostgres,
+              }));
+              return;
+            }
 
             if (hasPostgres) {
               try {

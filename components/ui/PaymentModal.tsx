@@ -1,6 +1,12 @@
-import React, { useState, useEffect } from 'react';
-import { Client, formatDateForDisplay } from '../../types';
-import { api } from '../../services/api';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Client } from '../../types';
+import { api, LocalCRMStorage } from '../../services/api';
+import {
+  applyPaymentToClientDebt,
+  computeClientDebtBreakdown,
+  formatOverduePeriod,
+} from '../../utils/debtBilling';
+import { formatRub } from '../../utils/additionalServices';
 import { Modal } from './Modal';
 import { Button } from './Button';
 
@@ -8,7 +14,13 @@ interface PaymentModalProps {
   isOpen: boolean;
   onClose: () => void;
   client: Client;
-  onPaymentSuccess: (newDebt: number, paidAmount: number, sendReceipt: boolean, receiptHtml?: string) => void;
+  onPaymentSuccess: (
+    newDebt: number,
+    paidAmount: number,
+    sendReceipt: boolean,
+    receiptHtml?: string,
+    updatedClient?: Client
+  ) => void;
   showToast: (message: string, type: 'success' | 'error') => void;
 }
 
@@ -26,8 +38,9 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   onPaymentSuccess,
   showToast,
 }) => {
-  const currentDebt = Math.max(0, Number(client['Долг'] || 0));
-  const totalSum = Number(client['Общая сумма'] || 0);
+  const debtBreakdown = useMemo(() => computeClientDebtBreakdown(client), [client]);
+  const currentDebt = debtBreakdown.totalDebt;
+  const totalSum = debtBreakdown.effectiveTotalSum;
 
   const [amountStr, setAmountStr] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<string>('Перевод на карту / СБП');
@@ -62,11 +75,31 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
 
     setIsSubmitting(true);
     try {
-      const res = await api.recordPayment(client.id, parsedAmount, paymentMethod, comment);
-      const newDebt = res.newDebt !== undefined ? res.newDebt : remainingDebt;
+      const { updatedClient, settledSummary, newDebt } = applyPaymentToClientDebt(
+        client,
+        parsedAmount
+      );
+
+      await api.updateClient(updatedClient);
+
+      const historyDetails = [
+        `Принято: ${formatCurrency(parsedAmount)} (${paymentMethod})`,
+        settledSummary.length > 0 ? `Закрыто: ${settledSummary.join(', ')}` : null,
+        `Остаток долга: ${formatCurrency(newDebt)}`,
+        comment.trim() ? `Комментарий: ${comment.trim()}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      LocalCRMStorage.logHistory(client.id, 'Admin', 'Оплата', historyDetails);
 
       let receiptHtml: string | undefined = undefined;
       if (sendReceipt) {
+        const settledLines =
+          settledSummary.length > 0
+            ? `\n<b>Распределение оплаты:</b>\n${settledSummary.map(s => `• ${s}`).join('\n')}\n`
+            : '';
+
         receiptHtml = `
 <b>🧾 ПОДТВЕРЖДЕНИЕ ОПЛАТЫ</b>
 
@@ -76,14 +109,14 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
 
 ✅ <b>Принята оплата:</b> <b>${formatCurrency(parsedAmount)}</b>
 💳 <b>Способ:</b> ${paymentMethod}
-${newDebt > 0 ? `❗️ <b>Остаток долга:</b> ${formatCurrency(newDebt)}` : `🎉 <b>Долг:</b> Оплачено полностью (0 ₽)`}
+${settledLines}${newDebt > 0 ? `❗️ <b>Остаток долга:</b> ${formatCurrency(newDebt)}` : `🎉 <b>Долг:</b> Оплачено полностью (0 ₽)`}
 ${comment ? `📝 <i>Примечание: ${comment}</i>\n` : ''}
 <i>Спасибо за оплату! Отель шин.</i>
         `.trim().replace(/\n/g, '<br/>');
       }
 
       showToast(`Оплата ${formatCurrency(parsedAmount)} успешно зачислена!`, 'success');
-      onPaymentSuccess(newDebt, parsedAmount, sendReceipt, receiptHtml);
+      onPaymentSuccess(newDebt, parsedAmount, sendReceipt, receiptHtml, updatedClient);
       onClose();
     } catch (err: any) {
       showToast(err.message || 'Ошибка проведения оплаты', 'error');
@@ -151,17 +184,49 @@ ${comment ? `📝 <i>Примечание: ${comment}</i>\n` : ''}
         <div className="grid grid-cols-2 gap-3 p-3.5 bg-gray-50 dark:bg-gray-700/40 rounded-xl border border-gray-200 dark:border-gray-700 text-sm">
           <div>
             <span className="text-xs text-gray-500 uppercase font-bold block">Сумма заказа</span>
-            <span className="text-base font-semibold text-gray-900 dark:text-white">
+            <span className="text-base font-semibold font-mono tabular-nums text-gray-900 dark:text-white">
               {formatCurrency(totalSum)}
             </span>
           </div>
           <div>
             <span className="text-xs uppercase font-bold block text-red-500">Текущий долг</span>
-            <span className={`text-lg font-black ${currentDebt > 0 ? 'text-red-600 dark:text-red-400' : 'text-green-600 dark:text-green-400'}`}>
+            <span className={`text-lg font-black font-mono tabular-nums ${currentDebt > 0 ? 'text-red-600 dark:text-red-400' : 'text-green-600 dark:text-green-400'}`}>
               {formatCurrency(currentDebt)}
             </span>
           </div>
         </div>
+
+        {/* Itemized Debt Composition */}
+        {currentDebt > 0 && (
+          <div className="rounded-xl border border-gray-200 dark:border-gray-700 divide-y divide-gray-100 dark:divide-gray-800 text-xs">
+            <div className="px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-gray-600 dark:text-gray-300">Основной договор хранения</span>
+              <span className={`font-mono tabular-nums font-semibold ${debtBreakdown.isBaseContractPaid ? 'text-emerald-600 dark:text-emerald-400' : 'text-gray-900 dark:text-white'}`}>
+                {debtBreakdown.isBaseContractPaid ? 'Оплачено' : formatRub(debtBreakdown.baseContractDebt)}
+              </span>
+            </div>
+            {debtBreakdown.unpaidOverdueCharges.map(charge => (
+              <div key={charge.id} className="px-3 py-2 flex items-center justify-between gap-2 bg-rose-50/40 dark:bg-rose-950/20">
+                <span className="text-rose-800 dark:text-rose-200">
+                  Просрочка мес. {charge.monthIndex} ({formatOverduePeriod(charge)})
+                </span>
+                <span className="font-mono tabular-nums font-bold text-rose-700 dark:text-rose-300 shrink-0">
+                  {formatRub(charge.amount)}
+                </span>
+              </div>
+            ))}
+            {debtBreakdown.unpaidServices.map(srv => (
+              <div key={srv.id} className="px-3 py-2 flex items-center justify-between gap-2 bg-amber-50/40 dark:bg-amber-950/20">
+                <span className="text-amber-900 dark:text-amber-200 truncate">
+                  Доп. услуга: {srv.title}
+                </span>
+                <span className="font-mono tabular-nums font-bold text-amber-800 dark:text-amber-300 shrink-0">
+                  {formatRub(srv.price)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* Amount Input */}
         <div>

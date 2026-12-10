@@ -2,7 +2,12 @@ import { Client, Settings, MessageTemplate, Master, ClientEvent, AppLog, parseCu
 import { photoStorage } from '../utils/photoStorage';
 import { offlineStorage } from './offlineStorage';
 import { syncManager } from './syncManager';
-import { isSupabaseConfigured, supabaseService } from './supabaseClient';
+import {
+  getServerHasPostgres,
+  isSupabaseConfigured,
+  setServerHasPostgres,
+  supabaseService,
+} from './supabaseClient';
 import { 
   INITIAL_CLIENTS, 
   INITIAL_ARCHIVE, 
@@ -595,25 +600,68 @@ export class PostgresCRMProvider implements ICRMProvider {
             googleSheetId: settings.googleSheetId
         };
 
-        const isMutation = ['add', 'edit', 'record_payment', 'archive', 'reorder', 'seasonal_swap', 'delete', 'bulk_delete'].includes(action);
+        const isMutation = [
+            'add',
+            'update',
+            'edit',
+            'payment',
+            'record_payment',
+            'archive',
+            'reorder',
+            'seasonal_swap',
+            'delete',
+            'bulkdelete',
+            'bulk_delete',
+            'import',
+        ].includes(action);
 
-        const handleOfflineFallback = async (reason: string) => {
+        const applyLocallyAndSyncOrQueue = async (reason: string, allowDirectSupabase: boolean = true) => {
             console.info(`[PostgresProvider] ${reason}. Применение изменений локально.`);
-            const localResult = executeLocalAction(action, finalPayload, user.username) as T;
+            const localResult = executeLocalAction(action, finalPayload, user.username) as any;
+
+            const payloadForSync = { ...payload };
+            if (localResult?.newId && payloadForSync.client && !payloadForSync.client.id) {
+                payloadForSync.client = { ...payloadForSync.client, id: localResult.newId };
+            }
+
             if (isMutation) {
+                // If direct Supabase is configured and we are online, write IMMEDIATELY to Supabase!
+                if (
+                    allowDirectSupabase &&
+                    isSupabaseConfigured() &&
+                    (typeof navigator === 'undefined' || navigator.onLine)
+                ) {
+                    try {
+                        const supaRes = await supabaseService.applyActionToSupabase(action, payloadForSync);
+                        if (supaRes.ok) {
+                            offlineStorage.cacheClients(LocalCRMStorage.getClients()).catch(() => {});
+                            offlineStorage.cacheArchive(LocalCRMStorage.getArchive()).catch(() => {});
+                            return localResult as T;
+                        }
+                    } catch (supaErr) {
+                        console.warn('[PostgresProvider] Direct Supabase write failed, queueing offline:', supaErr);
+                    }
+                }
+
+                // Otherwise queue in IndexedDB so SyncManager flushes as soon as DB is reachable
                 try {
-                    await offlineStorage.enqueueAction(action, payload);
+                    await offlineStorage.enqueueAction(action, payloadForSync);
                     syncManager.notifyQueueChanged();
                 } catch (e) {
                     console.warn('[PostgresProvider] Не удалось добавить в очередь синхронизации:', e);
                 }
             }
-            return localResult;
+            return localResult as T;
         };
 
-        // Если устройство явно отключено от интернета, сразу применяем локально без ожидания таймаута
+        // Если устройство явно отключено от интернета, сразу применяем локально и ставим в очередь
         if (typeof navigator !== 'undefined' && !navigator.onLine) {
-            return handleOfflineFallback('Устройство в режиме офлайн (нет интернет-соединения)');
+            return applyLocallyAndSyncOrQueue('Устройство в режиме офлайн (нет интернет-соединения)', false);
+        }
+
+        // Если уже известно, что серверного POSTGRES_URL нет, но настроен прямой Supabase — пишем сразу в Supabase без лишнего round-trip
+        if (isMutation && getServerHasPostgres() === false && isSupabaseConfigured()) {
+            return applyLocallyAndSyncOrQueue('Прямая запись в Supabase', true);
         }
 
         const controller = new AbortController();
@@ -629,33 +677,37 @@ export class PostgresCRMProvider implements ICRMProvider {
                     signal: controller.signal
                 });
             } catch (networkErr: any) {
-                return handleOfflineFallback(`Сервер недоступен (${networkErr?.message})`);
+                return applyLocallyAndSyncOrQueue(`Сервер недоступен (${networkErr?.message})`, true);
             } finally {
                 clearTimeout(timeoutId);
             }
 
             const contentType = response.headers.get('content-type') || '';
             if (!contentType.includes('application/json')) {
-                return handleOfflineFallback('Не-JSON ответ от сервера');
+                return applyLocallyAndSyncOrQueue('Не-JSON ответ от сервера', true);
             }
 
             if (!response.ok) {
                 const errorText = await response.text();
-                return handleOfflineFallback(`Код ответа ${response.status}: ${errorText.substring(0, 60)}`);
+                if (errorText.includes('POSTGRES_URL') || errorText.includes('Configuration Error')) {
+                    setServerHasPostgres(false);
+                }
+                return applyLocallyAndSyncOrQueue(`Код ответа ${response.status}: ${errorText.substring(0, 60)}`, true);
             }
 
             const result = await response.json();
             if (result.status === 'error') {
                 if (result.code === 'NO_DATABASE_URL' || (result.message && (result.message.includes('POSTGRES_URL') || result.message.includes('Configuration Error')))) {
-                    // База данных пока не настроена — штатный локальный режим без накопления ошибок
-                    return executeLocalAction(action, finalPayload, user.username) as T;
+                    setServerHasPostgres(false);
+                    return applyLocallyAndSyncOrQueue('POSTGRES_URL не задан в текущей среде', true);
                 }
                 throw new Error(result.message || 'Ошибка PostgreSQL');
             }
 
+            setServerHasPostgres(true);
             return result as T;
         } catch (e: any) {
-            return handleOfflineFallback(`Ошибка: ${e?.message}`);
+            return applyLocallyAndSyncOrQueue(`Ошибка: ${e?.message}`, true);
         }
     }
 
@@ -670,6 +722,20 @@ export class PostgresCRMProvider implements ICRMProvider {
 
     async getClients(): Promise<{ headers: string[]; clients: Client[]; archive: Client[] }> {
         const headers = getClientHeaders();
+
+        // Auto-discover Vercel/Supabase env config on first load
+        await syncManager.ensureServerConfig();
+
+        // If online and DB is connected, flush any pending offline queue items BEFORE reading from DB
+        if (
+            (typeof navigator === 'undefined' || navigator.onLine) &&
+            (getServerHasPostgres() === true || isSupabaseConfigured())
+        ) {
+            const pending = await offlineStorage.getPendingActions();
+            if (pending.length > 0) {
+                await syncManager.checkAndProcessQueue().catch(() => {});
+            }
+        }
 
         const processClients = async (data: any[]): Promise<Client[]> => {
             const list: Client[] = (data || []).map((c: any) => ({
@@ -692,18 +758,20 @@ export class PostgresCRMProvider implements ICRMProvider {
             return list;
         };
 
-        // Способ 2: Прямое чтение из Supabase через Project URL и API Key (без пароля)
-        if (isSupabaseConfigured() && (typeof navigator === 'undefined' || navigator.onLine)) {
+        // Если серверный POSTGRES_URL не задан, но настроен прямой Supabase — читаем напрямую из Supabase
+        if (getServerHasPostgres() !== true && isSupabaseConfigured() && (typeof navigator === 'undefined' || navigator.onLine)) {
             try {
                 const supaData = await supabaseService.fetchClients();
-                if (supaData && (supaData.clients.length > 0 || supaData.archive.length > 0)) {
+                if (supaData) {
                     const clients = await processClients(supaData.clients);
                     const archive = await processClients(supaData.archive);
-                    offlineStorage.cacheClients(clients).catch(() => {});
-                    offlineStorage.cacheArchive(archive).catch(() => {});
-                    LocalCRMStorage.saveClients(clients);
-                    LocalCRMStorage.saveArchive(archive);
-                    return { headers, clients, archive };
+                    if (clients.length > 0 || archive.length > 0) {
+                        offlineStorage.cacheClients(clients).catch(() => {});
+                        offlineStorage.cacheArchive(archive).catch(() => {});
+                        LocalCRMStorage.saveClients(clients);
+                        LocalCRMStorage.saveArchive(archive);
+                        return { headers, clients, archive };
+                    }
                 }
             } catch (err) {
                 console.warn('[PostgresCRMProvider] Supabase direct fetch error, falling back:', err);
@@ -722,19 +790,17 @@ export class PostgresCRMProvider implements ICRMProvider {
     }
 
     async addClient(clientData: Partial<Client>): Promise<Client> {
+        const assignedId = clientData.id || `c_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
         const payloadClient = {
             ...clientData,
+            id: assignedId,
             photoUrls: (clientData.photoUrls || []).join(','),
         };
         const result = await this.executeQuery('add', { client: payloadClient });
         const newClient = {
             ...clientData,
-            id: result?.newId || clientData.id,
+            id: result?.newId || assignedId,
         } as Client;
-
-        if (isSupabaseConfigured()) {
-            supabaseService.upsertClient(newClient).catch(e => console.warn('[Supabase] addClient mirror error:', e));
-        }
 
         return newClient;
     }
@@ -757,9 +823,6 @@ export class PostgresCRMProvider implements ICRMProvider {
 
         await this.executeQuery('update', { client: clientToSend });
 
-        if (isSupabaseConfigured()) {
-            supabaseService.upsertClient(updatedClient as Client).catch(e => console.warn('[Supabase] updateClient mirror error:', e));
-        }
         offlineStorage.cacheClients(LocalCRMStorage.getClients()).catch(() => {});
         offlineStorage.cacheArchive(LocalCRMStorage.getArchive()).catch(() => {});
 
@@ -768,15 +831,14 @@ export class PostgresCRMProvider implements ICRMProvider {
 
     async deleteClient(clientId: string): Promise<void> {
         await this.executeQuery('delete', { clientId });
-        if (isSupabaseConfigured()) {
-            supabaseService.deleteClient(clientId).catch(e => console.warn('[Supabase] deleteClient mirror error:', e));
-        }
         offlineStorage.cacheClients(LocalCRMStorage.getClients()).catch(() => {});
         offlineStorage.cacheArchive(LocalCRMStorage.getArchive()).catch(() => {});
     }
 
     async archiveClient(clientId: string): Promise<void> {
         await this.executeQuery('archive', { clientId });
+        offlineStorage.cacheClients(LocalCRMStorage.getClients()).catch(() => {});
+        offlineStorage.cacheArchive(LocalCRMStorage.getArchive()).catch(() => {});
     }
 
     async recordPayment(clientId: string, amount: number, paymentMethod: string, comment?: string): Promise<{ newDebt?: number; message: string; client?: Client }> {

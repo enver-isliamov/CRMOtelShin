@@ -1,10 +1,18 @@
 /**
  * Network Sync Manager for TireCRM.
- * Handles online/offline detection, background sync queue processing,
- * and automatic retries for pending Postgres mutations.
+ * Handles online/offline detection, Vercel–Supabase auto-discovery,
+ * background sync queue processing, and automatic retries for pending mutations.
  */
 import { offlineStorage, SyncAction } from './offlineStorage';
-import { isSupabaseConfigured, supabaseService } from './supabaseClient';
+import {
+  fetchServerPublicConfig,
+  getServerHasPostgres,
+  isSupabaseConfigured,
+  setServerHasPostgres,
+  supabaseService,
+} from './supabaseClient';
+
+export type DatabaseSyncMode = 'postgres' | 'supabase' | 'offline';
 
 export interface SyncStatus {
   isOnline: boolean;
@@ -13,6 +21,7 @@ export interface SyncStatus {
   lastSyncTime: number | null;
   lastError: string | null;
   failedActions: SyncAction[];
+  dbMode: DatabaseSyncMode;
 }
 
 type SyncListener = (status: SyncStatus) => void;
@@ -23,23 +32,50 @@ class SyncManager {
   private lastSyncTime: number | null = null;
   private lastError: string | null = null;
   private listeners: Set<SyncListener> = new Set();
-  private retryTimer: any = null;
+  private configBootstrapped: boolean = false;
+  private bootstrapPromise: Promise<void> | null = null;
 
   constructor() {
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => this.handleOnline());
       window.addEventListener('offline', () => this.handleOffline());
 
-      // Periodic queue check every 25 seconds
+      // Periodic queue check every 20 seconds
       setInterval(() => {
         if (this.isOnline && !this.isSyncing) {
           this.checkAndProcessQueue();
         }
-      }, 25000);
+      }, 20000);
 
-      // Initial check on boot
-      setTimeout(() => this.checkAndProcessQueue(), 2000);
+      // Immediate bootstrap + queue flush on boot
+      setTimeout(() => {
+        this.ensureServerConfig().then(() => this.checkAndProcessQueue());
+      }, 600);
     }
+  }
+
+  public async ensureServerConfig(): Promise<void> {
+    if (this.configBootstrapped) return;
+    if (!this.bootstrapPromise) {
+      this.bootstrapPromise = fetchServerPublicConfig()
+        .then(() => {
+          this.configBootstrapped = true;
+          this.notifyListeners();
+        })
+        .catch(() => {
+          this.configBootstrapped = true;
+        })
+        .finally(() => {
+          this.bootstrapPromise = null;
+        });
+    }
+    return this.bootstrapPromise;
+  }
+
+  public getDatabaseMode(): DatabaseSyncMode {
+    if (getServerHasPostgres() === true) return 'postgres';
+    if (isSupabaseConfigured()) return 'supabase';
+    return 'offline';
   }
 
   public subscribe(listener: SyncListener): () => void {
@@ -62,6 +98,7 @@ class SyncManager {
       lastSyncTime: this.lastSyncTime,
       lastError: this.lastError,
       failedActions: pending.filter(a => a.status === 'failed' || a.retryCount > 0),
+      dbMode: this.getDatabaseMode(),
     };
   }
 
@@ -69,8 +106,7 @@ class SyncManager {
     this.isOnline = true;
     this.lastError = null;
     this.notifyListeners();
-    // Immediate sync when connection returns
-    this.checkAndProcessQueue();
+    this.ensureServerConfig().then(() => this.checkAndProcessQueue());
   }
 
   private handleOffline() {
@@ -86,13 +122,29 @@ class SyncManager {
   }
 
   /**
-   * Process all queued actions against Postgres API
+   * Process all queued offline actions against PostgreSQL (/api/crm) and/or Supabase Direct.
+   * Only removes an item from IndexedDB once a real remote database write succeeds.
    */
-  public async checkAndProcessQueue(): Promise<{ success: boolean; syncedCount: number; remainingCount: number }> {
-    if (this.isSyncing) return { success: false, syncedCount: 0, remainingCount: 0 };
+  public async checkAndProcessQueue(): Promise<{
+    success: boolean;
+    syncedCount: number;
+    remainingCount: number;
+  }> {
+    if (this.isSyncing) {
+      const pending = await offlineStorage.getPendingActions();
+      return { success: false, syncedCount: 0, remainingCount: pending.length };
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      const pending = await offlineStorage.getPendingActions();
+      return { success: false, syncedCount: 0, remainingCount: pending.length };
+    }
+
+    await this.ensureServerConfig();
 
     const queue = await offlineStorage.getPendingActions();
     if (queue.length === 0) {
+      await this.notifyListeners();
       return { success: true, syncedCount: 0, remainingCount: 0 };
     }
 
@@ -105,63 +157,82 @@ class SyncManager {
 
     try {
       for (const item of queue) {
-        try {
-          const payload = {
-            action: item.action,
-            ...item.payload,
-            user: user.username,
-            _syncQueueId: item.id,
-          };
+        let wroteToPostgres = false;
+        let wroteToSupabase = false;
+        let lastItemError = '';
 
+        // 1. Try server PostgreSQL API (/api/crm) if Vercel Postgres / Supabase Postgres is available
+        if (getServerHasPostgres() !== false) {
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), 10000);
+          try {
+            const response = await fetch('/api/crm', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: item.action,
+                ...item.payload,
+                user: user.username,
+                _syncQueueId: item.id,
+              }),
+              signal: controller.signal,
+            });
+            clearTimeout(timeoutId);
 
-          // Direct Supabase sync if configured (Passwordless Mode)
-          if (isSupabaseConfigured()) {
-            try {
-              if (item.action === 'add' || item.action === 'edit' || item.action === 'record_payment' || item.action === 'reorder' || item.action === 'seasonal_swap' || item.action === 'archive') {
-                const clientData = item.payload.client || item.payload.updatedClient;
-                if (clientData) {
-                  await supabaseService.upsertClient(clientData);
-                }
-              } else if (item.action === 'delete') {
-                await supabaseService.deleteClient(item.payload.clientId);
+            const contentType = response.headers.get('content-type') || '';
+            if (response.ok && contentType.includes('application/json')) {
+              const result = await response.json();
+              if (result.status === 'success') {
+                wroteToPostgres = true;
+                setServerHasPostgres(true);
+              } else if (
+                result.code === 'NO_DATABASE_URL' ||
+                (result.message &&
+                  (result.message.includes('POSTGRES_URL') ||
+                    result.message.includes('Configuration Error')))
+              ) {
+                setServerHasPostgres(false);
+                lastItemError = 'POSTGRES_URL не задан в текущей среде';
+              } else {
+                lastItemError = result.message || 'Ошибка PostgreSQL';
               }
-            } catch (supaErr) {
-              console.warn('[SyncManager] Supabase direct sync error:', supaErr);
+            } else {
+              const errorText = await response.text().catch(() => '');
+              if (errorText.includes('POSTGRES_URL') || errorText.includes('Configuration Error')) {
+                setServerHasPostgres(false);
+              }
+              lastItemError = `Сервер вернул ${response.status}`;
             }
+          } catch (pgErr: any) {
+            clearTimeout(timeoutId);
+            lastItemError = pgErr?.message || 'Сервер /api/crm недоступен';
           }
+        }
 
-          const response = await fetch('/api/crm', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-            signal: controller.signal,
-          });
-
-          clearTimeout(timeoutId);
-
-          if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`Server returned ${response.status}: ${errorText.substring(0, 80)}`);
+        // 2. Write directly to Supabase if configured (either as primary when POSTGRES_URL is absent,
+        //    or as mirror if Postgres didn't complete the write)
+        if (!wroteToPostgres && isSupabaseConfigured()) {
+          const supaRes = await supabaseService.applyActionToSupabase(item.action, item.payload);
+          if (supaRes.ok) {
+            wroteToSupabase = true;
+          } else if (supaRes.error) {
+            lastItemError = supaRes.error;
           }
+        }
 
-          const result = await response.json();
-          if (result.status === 'error' && result.code !== 'NO_DATABASE_URL') {
-            throw new Error(result.message || 'Server error');
-          }
-
-          // Successfully processed
+        // 3. Only dequeue if a real remote DB write succeeded
+        if (wroteToPostgres || wroteToSupabase) {
           await offlineStorage.removeAction(item.id);
           syncedCount++;
           this.lastSyncTime = Date.now();
           this.lastError = null;
-        } catch (itemErr: any) {
-          console.warn(`[SyncManager] Action ${item.action} failed:`, itemErr?.message);
-          await offlineStorage.markActionFailed(item.id, itemErr?.message || 'Sync failed');
-          this.lastError = itemErr?.message || 'Ошибка синхронизации';
-          
-          // Stop sequential processing if network failed to prevent out-of-order execution
+        } else {
+          const msg =
+            lastItemError ||
+            'База данных не подключена: добавьте ключи Supabase в Настройках или выполните Redeploy на Vercel.';
+          await offlineStorage.markActionFailed(item.id, msg);
+          this.lastError = msg;
+          // Stop sequential processing so actions stay in chronological order
           break;
         }
       }
@@ -169,14 +240,24 @@ class SyncManager {
       this.isSyncing = false;
       const remaining = await offlineStorage.getPendingActions();
       await this.notifyListeners();
-      return { success: true, syncedCount, remainingCount: remaining.length };
+      return {
+        success: remaining.length === 0,
+        syncedCount,
+        remainingCount: remaining.length,
+      };
     }
   }
 
   /**
-   * Manual retry trigger
+   * Manual retry trigger (re-checks Vercel/Supabase env config first!)
    */
-  public async retrySync(): Promise<{ success: boolean; syncedCount: number; remainingCount: number }> {
+  public async retrySync(): Promise<{
+    success: boolean;
+    syncedCount: number;
+    remainingCount: number;
+  }> {
+    this.configBootstrapped = false;
+    await this.ensureServerConfig();
     return this.checkAndProcessQueue();
   }
 }

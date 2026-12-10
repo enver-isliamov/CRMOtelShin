@@ -26,6 +26,8 @@ import {
 import { ExportClientsModal } from './ui/ExportClientsModal';
 import { ImportClientsModal } from './ui/ImportClientsModal';
 import { BulkMessageModal } from './ui/BulkMessageModal';
+import { computeClientDebtBreakdown } from '../utils/debtBilling';
+import { formatRub } from '../utils/additionalServices';
 
 export type GroupByOption = 'none' | 'season' | 'expiry' | 'warehouse' | 'status' | 'rims';
 export type StorageStatusFilter = 'all' | 'expiring' | 'expired' | 'in_storage' | 'with_client' | 'debt';
@@ -78,6 +80,8 @@ const ClientRowItem: React.FC<{
     const expiry = isTiresOut ? null : checkStorageExpiry(client['Окончание']);
     const isUrgentExpiry = expiry?.isUrgent === true;
     const ordersCount = client.ordersCount || client.orders?.length || 1;
+    const debtBreakdown = useMemo(() => computeClientDebtBreakdown(client), [client]);
+    const effectiveDebt = debtBreakdown.totalDebt;
 
     return (
         <div 
@@ -108,19 +112,23 @@ const ClientRowItem: React.FC<{
                         </span>
                      )}
 
-                     {(client['Долг'] || 0) > 0 && (
-                        <span className="flex-shrink-0 w-2.5 h-2.5 rounded-full bg-red-500 shadow-sm ring-1 ring-red-400/50" title={`Долг: ${client['Долг']} ₽`}></span>
+                     {effectiveDebt > 0 && (
+                        <span className="flex-shrink-0 w-2.5 h-2.5 rounded-full bg-red-500 shadow-sm ring-1 ring-red-400/50" title={`Долг: ${formatRub(effectiveDebt)}`}></span>
                      )}
                      {isUrgentExpiry && (
                         <span 
                             className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-200 border border-rose-300/80 dark:border-rose-800 shadow-2xs whitespace-nowrap"
                             title={expiry.statusText}
                         >
-                            <span className="relative flex h-2 w-2">
-                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75"></span>
-                                <span className="relative inline-flex rounded-full h-2 w-2 bg-rose-600"></span>
+                            <span>
+                                {debtBreakdown.inGracePeriod
+                                    ? `Льготный: ${debtBreakdown.graceDaysUsed}/7 дн.`
+                                    : debtBreakdown.unpaidOverdueCharges.length > 0
+                                    ? `Просрочка: ${debtBreakdown.unpaidOverdueCharges.length} мес.`
+                                    : expiry.isExpired
+                                    ? 'Срок истёк!'
+                                    : `Истекает: ${expiry.shortText}`}
                             </span>
-                            <span>{expiry.isExpired ? 'Срок истёк!' : `Истекает: ${expiry.shortText}`}</span>
                         </span>
                      )}
                 </div>
@@ -156,16 +164,16 @@ const ClientRowItem: React.FC<{
             <div className="text-right flex flex-col gap-1 flex-shrink-0">
                  {isTiresOut ? (
                      <>
-                         <span className="text-xs font-semibold text-gray-500 dark:text-gray-400">
+                         <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 tabular-nums">
                              {client['Окончание'] ? `Выдан: ${formatDateForDisplay(client['Окончание'])}` : 'Шины на руках'}
                          </span>
-                         <span className="text-[11px] font-bold text-gray-400 dark:text-gray-500">
-                             {client['Статус сделки'] || 'Сезон завершён'}
+                         <span className={`text-[11px] font-bold tabular-nums ${effectiveDebt > 0 ? 'text-red-600 dark:text-red-400' : 'text-gray-400 dark:text-gray-500'}`}>
+                             {effectiveDebt > 0 ? `Долг: ${formatRub(effectiveDebt)}` : (client['Статус сделки'] || 'Сезон завершён')}
                          </span>
                      </>
                  ) : (
                      <>
-                         <span className={`text-sm flex items-center justify-end gap-1.5 ${
+                         <span className={`text-sm flex items-center justify-end gap-1.5 tabular-nums ${
                              isUrgentExpiry 
                                  ? 'font-bold text-rose-600 dark:text-rose-400' 
                                  : 'text-gray-600 dark:text-gray-300'
@@ -173,16 +181,16 @@ const ClientRowItem: React.FC<{
                              <span>{formatDateForDisplay(client['Окончание'])}</span>
                              {isUrgentExpiry && (
                                  <span className="text-[10px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-rose-500 text-white shadow-2xs">
-                                     ≤ 7 дн.
+                                     {expiry.isExpired ? 'Истёк' : '≤ 7 дн.'}
                                  </span>
                              )}
                          </span>
-                         <span className={`font-bold text-sm ${
-                             (client['Долг'] || 0) > 0 
+                         <span className={`font-bold text-sm tabular-nums ${
+                             effectiveDebt > 0 
                              ? 'text-red-600 dark:text-red-400' 
                              : 'text-gray-900 dark:text-white'
                          }`}>
-                             {new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 }).format(client['Долг'] || 0)}
+                             {formatRub(effectiveDebt)}
                          </span>
                      </>
                  )}
@@ -285,7 +293,7 @@ export const ClientsView: React.FC<{
       if (isOut) withClient++;
       else inStorage++;
 
-      if ((c['Долг'] || 0) > 0) debt++;
+      if (computeClientDebtBreakdown(c).totalDebt > 0) debt++;
     });
 
     return { 
@@ -341,11 +349,11 @@ export const ClientsView: React.FC<{
             c['Статус сделки'] === 'Завершено'
         );
     } else if (filters.storageStatus === 'debt') {
-        clientsToFilter = clientsToFilter.filter(client => (client['Долг'] || 0) > 0);
+        clientsToFilter = clientsToFilter.filter(client => computeClientDebtBreakdown(client).totalDebt > 0);
     }
 
     if (filters.debt && filters.storageStatus !== 'debt') {
-        clientsToFilter = clientsToFilter.filter(client => (client['Долг'] || 0) > 0);
+        clientsToFilter = clientsToFilter.filter(client => computeClientDebtBreakdown(client).totalDebt > 0);
     }
     if (filters.expiring && filters.storageStatus === 'all') {
         clientsToFilter = clientsToFilter.filter(client => {
@@ -534,7 +542,7 @@ export const ClientsView: React.FC<{
         const group = map.get(groupId)!;
         group.clients.push(client);
         group.totalTires += Number(client['Кол-во шин']) || 4;
-        group.totalDebt += Number(client['Долг']) || 0;
+        group.totalDebt += computeClientDebtBreakdown(client).totalDebt;
     });
 
     const result = Array.from(map.values());
@@ -607,7 +615,13 @@ export const ClientsView: React.FC<{
   const handleLoadView = (viewId: string) => {
     const view = savedViews.find(v => v.id === viewId);
     if (view) {
-        setFilters(view.filters);
+        setFilters({
+            status: view.filters.status || 'all',
+            warehouse: view.filters.warehouse || 'all',
+            debt: Boolean(view.filters.debt),
+            expiring: Boolean((view.filters as any).expiring),
+            storageStatus: ((view.filters as any).storageStatus as StorageStatusFilter) || 'all',
+        });
         setSortConfig(view.sortConfig);
         showToast(`Загружено представление: ${view.name}`, 'success');
     }
@@ -990,7 +1004,7 @@ export const ClientsView: React.FC<{
                         onRemove={() => setFilters(prev => ({ ...prev, storageStatus: 'all', expiring: false, debt: false }))} 
                     />
                 )}
-                {filters.expiring && filters.storageStatus === 'all' && <FilterBadge text={`Истекают ≤ 7 дн. (${urgentCount})`} onRemove={() => removeFilter('expiring')} />}
+                {filters.expiring && filters.storageStatus === 'all' && <FilterBadge text={`Истекают ≤ 7 дн. (${statusCounts.urgentTotal})`} onRemove={() => removeFilter('expiring')} />}
                 {filters.debt && filters.storageStatus === 'all' && <FilterBadge text="С долгом" onRemove={() => removeFilter('debt')} />}
                 {filters.status !== 'all' && <FilterBadge text={filters.status} onRemove={() => removeFilter('status')} />}
                 {filters.warehouse !== 'all' && <FilterBadge text={filters.warehouse} onRemove={() => removeFilter('warehouse')} />}

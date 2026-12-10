@@ -101,6 +101,21 @@ export interface OrderServiceItem {
   isCustomPrice?: boolean;
 }
 
+export type OverdueChargeStatus = 'unpaid' | 'paid' | 'waived';
+
+export interface OverdueChargeItem {
+  id: string;
+  monthIndex: number;
+  periodStart: string; // YYYY-MM-DD
+  periodEnd: string;   // YYYY-MM-DD
+  baseAmount: number;
+  amount: number;
+  status: OverdueChargeStatus;
+  paidAt?: string;
+  waivedAt?: string;
+  note?: string;
+}
+
 export interface TireGroup {
   id: string;
   brand: string;

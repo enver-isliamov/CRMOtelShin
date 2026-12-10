@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { Client, MessageTemplate, OrderServiceItem, TireGroup, formatDateForDisplay, parseDate, Settings, checkStorageExpiry } from '../types';
 import { api, LocalCRMStorage } from '../services/api';
@@ -10,6 +10,7 @@ import { OrderHistory, OrderStatusBadge } from './ui/Timeline';
 import { PaymentModal } from './ui/PaymentModal';
 import { SeasonalSwapModal } from './ui/SeasonalSwapModal';
 import { AddServiceModal } from './ui/AddServiceModal';
+import { DebtManagementModal } from './ui/DebtManagementModal';
 import { RussianCarPlateBadge } from './ui/CarPlateBadge';
 import {
     buildLegacyServiceFlags,
@@ -20,6 +21,12 @@ import {
     formatServicesPlainText,
     mergeServicesIntoMetadata,
 } from '../utils/additionalServices';
+import {
+    buildClientWithDebtState,
+    computeClientDebtBreakdown,
+    formatOverduePeriod,
+    getTelegramExternalUrl,
+} from '../utils/debtBilling';
 
 // --- CANONICAL ICONS ---
 import { 
@@ -298,14 +305,69 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
     const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
     const [isSwapModalOpen, setIsSwapModalOpen] = useState(false);
     const [isAddServiceModalOpen, setIsAddServiceModalOpen] = useState(false);
+    const [isDebtModalOpen, setIsDebtModalOpen] = useState(false);
+    const [isArchiveDebtGateOpen, setIsArchiveDebtGateOpen] = useState(false);
     const [serviceBusyId, setServiceBusyId] = useState<string | null>(null);
     const [confirmRemoveServiceId, setConfirmRemoveServiceId] = useState<string | null>(null);
     const [selectedLightboxUrl, setSelectedLightboxUrl] = useState<string | null>(null);
     const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
+    const syncedOverdueRef = useRef<Set<string>>(new Set());
+
+    const debtBreakdown = useMemo(() => computeClientDebtBreakdown(client), [client]);
+
+    // Auto-persist newly accrued overdue monthly charges (7-day grace period -> full calendar months)
+    useEffect(() => {
+        if (!client || !debtBreakdown.hasUnpersistedOverdue || debtBreakdown.isTiresOut) return;
+        const syncKey = `${client.id}_${debtBreakdown.newlyAccruedCharges.map(c => c.id).join(',')}`;
+        if (syncedOverdueRef.current.has(syncKey)) return;
+        syncedOverdueRef.current.add(syncKey);
+
+        const updated = buildClientWithDebtState(client, {
+            baseContractDebt: debtBreakdown.baseContractDebt,
+            overdueCharges: debtBreakdown.overdueCharges,
+            totalSumOverride: debtBreakdown.effectiveTotalSum,
+        });
+
+        const periodsText = debtBreakdown.newlyAccruedCharges
+            .map(c => `мес. ${c.monthIndex} (${formatOverduePeriod(c)}): +${formatRub(c.amount)}`)
+            .join('; ');
+
+        api.updateClient(updated)
+            .then(() => {
+                LocalCRMStorage.logHistory(
+                    client.id,
+                    'Система',
+                    'Автоначисление просрочки',
+                    `После 7-дневного льготного периода начислено: ${periodsText}`
+                );
+                setClient(updated);
+                refreshData();
+            })
+            .catch(err => {
+                console.warn('Auto overdue persist failed:', err);
+                syncedOverdueRef.current.delete(syncKey);
+            });
+    }, [client, debtBreakdown, refreshData]);
 
     const handleSwapComplete = (updatedClient: Client) => {
         setClient(updatedClient);
         refreshData();
+    };
+
+    const handleDebtUpdated = (updatedClient: Client, message: string) => {
+        setClient(updatedClient);
+        refreshData();
+        showToast(message, 'success');
+    };
+
+    const handleOpenTelegramChat = () => {
+        if (!client) return;
+        const params = new URLSearchParams();
+        if (client['Chat ID']) {
+            params.set('chatId', String(client['Chat ID']));
+        }
+        params.set('clientId', String(client.id));
+        navigate(`/chat?${params.toString()}`);
     };
 
     const handleServicesAdded = (
@@ -329,27 +391,17 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
         if (!client || serviceBusyId) return;
         setServiceBusyId(service.id);
         try {
+            const bd = computeClientDebtBreakdown(client);
             const currentList = extractClientServices(client);
             const nextList = currentList.map(s =>
                 s.id === service.id ? { ...s, isPaid: true } : s
             );
-            const currentDebt = Number(client['Долг'] || 0);
-            const nextDebt = Math.max(0, currentDebt - service.price);
-            const legacyFlags = buildLegacyServiceFlags(nextList);
-            const nextStatus =
-                nextDebt === 0 && (client['Статус сделки'] === 'Частичная оплата' || client['Статус сделки'] === 'Без оплаты')
-                    ? 'Оплачено'
-                    : client['Статус сделки'];
-
-            const updatedClient: Client = {
-                ...client,
-                'Долг': nextDebt,
-                'Статус сделки': nextStatus,
-                'Услуга: Вывоз': legacyFlags['Услуга: Вывоз'],
-                'Услуга: Мойка': legacyFlags['Услуга: Мойка'],
-                'Услуга: Упаковка': legacyFlags['Услуга: Упаковка'],
-                metadata: mergeServicesIntoMetadata(client.metadata, nextList),
-            };
+            const updatedClient = buildClientWithDebtState(client, {
+                baseContractDebt: bd.baseContractDebt,
+                overdueCharges: bd.overdueCharges,
+                services: nextList,
+                totalSumOverride: bd.effectiveTotalSum,
+            });
 
             await api.updateClient(updatedClient);
             LocalCRMStorage.logHistory(
@@ -372,26 +424,18 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
         if (!client || serviceBusyId) return;
         setServiceBusyId(service.id);
         try {
+            const bd = computeClientDebtBreakdown(client);
             const currentList = extractClientServices(client);
             const nextList = currentList.filter(s => s.id !== service.id);
-            const legacyFlags = buildLegacyServiceFlags(nextList);
-
             const priceDelta = service.isFree ? 0 : Math.max(0, Number(service.price) || 0);
-            const nextTotal = Math.max(0, Number(client['Общая сумма'] || 0) - priceDelta);
-            const shouldReduceDebt = !service.isFree && service.isPaid === false;
-            const nextDebt = shouldReduceDebt
-                ? Math.max(0, Number(client['Долг'] || 0) - priceDelta)
-                : Number(client['Долг'] || 0);
+            const nextTotal = Math.max(0, bd.effectiveTotalSum - priceDelta);
 
-            const updatedClient: Client = {
-                ...client,
-                'Общая сумма': nextTotal,
-                'Долг': nextDebt,
-                'Услуга: Вывоз': legacyFlags['Услуга: Вывоз'],
-                'Услуга: Мойка': legacyFlags['Услуга: Мойка'],
-                'Услуга: Упаковка': legacyFlags['Услуга: Упаковка'],
-                metadata: mergeServicesIntoMetadata(client.metadata, nextList),
-            };
+            const updatedClient = buildClientWithDebtState(client, {
+                baseContractDebt: bd.baseContractDebt,
+                overdueCharges: bd.overdueCharges,
+                services: nextList,
+                totalSumOverride: nextTotal,
+            });
 
             await api.updateClient(updatedClient);
             LocalCRMStorage.logHistory(
@@ -461,6 +505,11 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
 
     const handleArchive = async () => {
         if (!client) return;
+        const currentBreakdown = computeClientDebtBreakdown(client);
+        if (currentBreakdown.totalDebt > 0) {
+            setIsArchiveDebtGateOpen(true);
+            return;
+        }
         if (window.confirm(`Вы уверены, что хотите завершить хранение и перевести заказ клиента "${client['Имя клиента']}" в архив?`)) {
             setIsSubmitting(true);
             try {
@@ -476,8 +525,16 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
         }
     };
 
-    const handlePaymentSuccess = async (newDebt: number, _paidAmount: number, sendReceipt: boolean, receiptHtml?: string) => {
-        if (client) {
+    const handlePaymentSuccess = async (
+        newDebt: number,
+        _paidAmount: number,
+        sendReceipt: boolean,
+        receiptHtml?: string,
+        updatedClient?: Client
+    ) => {
+        if (updatedClient) {
+            setClient(updatedClient);
+        } else if (client) {
             setClient(prev => prev ? ({ ...prev, 'Долг': newDebt }) : prev);
         }
         await refreshData();
@@ -571,11 +628,18 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
             tiresText = (client['Заказ - QR'] || '').split('||JSON:')[0];
         }
 
+        const bd = computeClientDebtBreakdown(client);
         const servicesList = extractClientServices(client);
         const servicesTelegramBlock = formatServicesForTelegram(servicesList);
         const servicesSection = servicesTelegramBlock
             ? `\n\n<b>Дополнительные услуги:</b>\n${servicesTelegramBlock}`
             : '';
+        const overdueSection =
+            bd.unpaidOverdueCharges.length > 0
+                ? `\n\n<b>Просрочка хранения:</b>\n${bd.unpaidOverdueCharges
+                      .map(c => `• Мес. ${c.monthIndex} (${formatOverduePeriod(c)}): ${formatCurrency(c.amount)}`)
+                      .join('\n')}`
+                : '';
 
         const receiptHtml = `
 <b>📃 ДЕТАЛИ ЗАКАЗА (ДОГОВОР)</b>
@@ -589,12 +653,12 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
 (с ${formatDateForDisplay(client['Начало'])} по ${formatDateForDisplay(client['Окончание'])})
 
 - - - - - - - - - - - - - -
-${tiresText}${servicesSection}
+${tiresText}${servicesSection}${overdueSection}
 - - - - - - - - - - - - - -
 
-💰 <b>Сумма заказа:</b> ${formatCurrency(client['Общая сумма'])}
+💰 <b>Сумма заказа:</b> ${formatCurrency(bd.effectiveTotalSum)}
 (Тариф: ${formatCurrency(client['Цена за месяц'])}/мес)
-${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${formatCurrency(client['Долг'])}` : ''}
+${bd.totalDebt > 0 ? `❗️ <b>К оплате (Долг):</b> ${formatCurrency(bd.totalDebt)}` : '✅ <b>Оплата:</b> Оплачено 100%'}
 
 📍 <b>Склад:</b> ${client['Склад хранения']}
 
@@ -665,7 +729,10 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
         'Завершено': 'bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 border-gray-200 dark:border-gray-700',
     }[status] || 'bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 border-gray-200 dark:border-gray-700';
 
-    const hasDebt = Number(client['Долг'] || 0) > 0;
+    const effectiveDebt = debtBreakdown.totalDebt;
+    const effectiveTotalSum = debtBreakdown.effectiveTotalSum;
+    const hasDebt = effectiveDebt > 0;
+    const telegramExternalUrl = getTelegramExternalUrl(client);
 
     return (
         <div className="flex flex-col h-full bg-gray-50/70 dark:bg-gray-950">
@@ -852,7 +919,7 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                                 status={client['Статус сделки']}
                                                 isArchived={client.is_archived || isTiresOut}
                                                 warehouse={client['Склад хранения']}
-                                                debt={Number(client['Долг'] || 0)}
+                                                debt={effectiveDebt}
                                                 cell={client['Ячейка']}
                                                 showCell={false}
                                             />
@@ -871,10 +938,14 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                             <p className={`text-base sm:text-lg font-black mt-0.5 whitespace-nowrap tabular-nums ${
                                                 hasDebt ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'
                                             }`}>
-                                                {new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 }).format(Number(client['Долг'] || 0))}
+                                                {formatRub(effectiveDebt)}
                                             </p>
-                                            <span className={`text-[10px] font-bold ${hasDebt ? 'text-rose-500' : 'text-emerald-500'}`}>
-                                                {hasDebt ? 'Задолженность' : 'Оплачено 100%'}
+                                            <span className={`text-[10px] font-bold block truncate ${hasDebt ? 'text-rose-500' : 'text-emerald-500'}`}>
+                                                {!hasDebt
+                                                    ? 'Оплачено 100%'
+                                                    : debtBreakdown.isBaseContractPaid
+                                                    ? 'Договор оплачен · просрочка/услуги'
+                                                    : 'Есть задолженность'}
                                             </span>
                                         </div>
 
@@ -882,9 +953,9 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                         <div className="p-2.5 rounded-xl bg-gray-50/90 dark:bg-gray-900/40 border border-gray-200/70 dark:border-gray-700/70">
                                             <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Сумма заказа</span>
                                             <p className="text-base sm:text-lg font-black mt-0.5 text-gray-900 dark:text-white whitespace-nowrap tabular-nums">
-                                                {new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 }).format(Number(client['Общая сумма'] || 0))}
+                                                {formatRub(effectiveTotalSum)}
                                             </p>
-                                            <span className="text-[10px] text-gray-400 whitespace-nowrap">
+                                            <span className="text-[10px] text-gray-400 whitespace-nowrap tabular-nums">
                                                 {client['Цена за месяц'] || 0} ₽/мес
                                             </span>
                                         </div>
@@ -897,14 +968,8 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                         }`}>
                                             <div className="flex items-center justify-between">
                                                 <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Окончание</span>
-                                                {expiryInfo?.isUrgent && (
-                                                    <span className="relative flex h-2 w-2">
-                                                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75"></span>
-                                                        <span className="relative inline-flex rounded-full h-2 w-2 bg-rose-600"></span>
-                                                    </span>
-                                                )}
                                             </div>
-                                            <p className={`text-base sm:text-lg font-black mt-0.5 whitespace-nowrap ${
+                                            <p className={`text-base sm:text-lg font-black mt-0.5 whitespace-nowrap tabular-nums ${
                                                 expiryInfo?.isUrgent ? 'text-rose-600 dark:text-rose-400' : 'text-gray-900 dark:text-white'
                                             }`}>
                                                 {formatDateForDisplay(client['Окончание'])}
@@ -913,7 +978,9 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                                 <span className={`text-[10px] font-bold ${
                                                     expiryInfo.isUrgent ? 'text-rose-600 dark:text-rose-400 font-extrabold' : 'text-blue-500'
                                                 } whitespace-nowrap`}>
-                                                    {expiryInfo.text}
+                                                    {debtBreakdown.inGracePeriod
+                                                        ? `Льготный: ${debtBreakdown.graceDaysUsed}/7 дн.`
+                                                        : expiryInfo.text}
                                                 </span>
                                             ) : (
                                                 <span className="text-[10px] text-gray-400">{client['Срок']} мес.</span>
@@ -936,15 +1003,147 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2.5 text-xs text-gray-600 dark:text-gray-300">
                                         <div className="flex items-center justify-between p-1.5 rounded-lg bg-gray-50/60 dark:bg-gray-900/30">
                                             <span className="text-gray-400 text-[11px]">Начало:</span>
-                                            <span className="font-bold whitespace-nowrap">{formatDateForDisplay(client['Начало'])}</span>
+                                            <span className="font-bold whitespace-nowrap tabular-nums">{formatDateForDisplay(client['Начало'])}</span>
                                         </div>
                                         <div className="flex items-center justify-between p-1.5 rounded-lg bg-gray-50/60 dark:bg-gray-900/30">
                                             <span className="text-gray-400 text-[11px]">Срок:</span>
-                                            <span className="font-bold whitespace-nowrap">{client['Срок']} мес.</span>
+                                            <span className="font-bold whitespace-nowrap tabular-nums">{client['Срок']} мес.</span>
                                         </div>
                                         <div className="col-span-2 sm:col-span-1 flex items-center justify-between p-1.5 rounded-lg bg-gray-50/60 dark:bg-gray-900/30">
                                             <span className="text-gray-400 text-[11px]">Напомнить:</span>
-                                            <span className="font-bold whitespace-nowrap">{formatDateForDisplay(client['Напомнить'])}</span>
+                                            <span className="font-bold whitespace-nowrap tabular-nums">{formatDateForDisplay(client['Напомнить'])}</span>
+                                        </div>
+                                    </div>
+
+                                    {/* Transparent Debt & Billing Breakdown Panel */}
+                                    <div className="mt-3 pt-3 border-t border-gray-100 dark:border-gray-700/70 space-y-2.5">
+                                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                                            <span className="text-xs font-bold text-gray-800 dark:text-gray-200">
+                                                Структура расчётов и долга
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setIsDebtModalOpen(true)}
+                                                    className="px-2.5 py-1 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 text-xs font-semibold transition-colors whitespace-nowrap"
+                                                >
+                                                    Изменить / Списать
+                                                </button>
+                                                {hasDebt && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setIsPaymentModalOpen(true)}
+                                                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors whitespace-nowrap tabular-nums"
+                                                    >
+                                                        Оплатить {formatRub(effectiveDebt)}
+                                                    </button>
+                                                )}
+                                            </div>
+                                        </div>
+
+                                        {debtBreakdown.inGracePeriod && (
+                                            <div className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                                                Льготный период: день {debtBreakdown.graceDaysUsed} из 7 (осталось {debtBreakdown.graceDaysRemaining} дн.). На 8-й день после окончания срока автоматически начислится полный месяц хранения ({formatRub(debtBreakdown.monthlyRate)}) с {formatDateForDisplay(client['Окончание'])}.
+                                            </div>
+                                        )}
+
+                                        <div className="rounded-xl border border-gray-200/80 dark:border-gray-700/80 bg-gray-50/50 dark:bg-gray-900/30 divide-y divide-gray-100 dark:divide-gray-700/70 text-xs">
+                                            {/* Row 1: Base Storage Contract */}
+                                            <div className="px-3 py-2 flex items-center justify-between gap-2">
+                                                <div className="min-w-0">
+                                                    <span className="font-semibold text-gray-800 dark:text-gray-200">
+                                                        Основной договор хранения
+                                                    </span>
+                                                    <span className="block text-[11px] text-gray-500 dark:text-gray-400 tabular-nums">
+                                                        {formatDateForDisplay(client['Начало'])} — {formatDateForDisplay(client['Окончание'])} ({client['Срок']} мес.)
+                                                    </span>
+                                                </div>
+                                                {debtBreakdown.isBaseContractPaid ? (
+                                                    <span className="font-semibold text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                                                        Оплачено 100%
+                                                    </span>
+                                                ) : (
+                                                    <span className="font-mono font-bold text-rose-600 dark:text-rose-400 whitespace-nowrap tabular-nums">
+                                                        Долг {formatRub(debtBreakdown.baseContractDebt)}
+                                                    </span>
+                                                )}
+                                            </div>
+
+                                            {/* Row 2: Overdue Monthly Charges */}
+                                            {debtBreakdown.overdueCharges.length > 0 && (
+                                                <div className="px-3 py-2 space-y-1.5">
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <span className="font-semibold text-gray-800 dark:text-gray-200">
+                                                            Просрочка хранения (помесячно)
+                                                        </span>
+                                                        <span className={`font-mono font-bold whitespace-nowrap tabular-nums ${
+                                                            debtBreakdown.unpaidOverdueSum > 0
+                                                                ? 'text-rose-600 dark:text-rose-400'
+                                                                : 'text-emerald-600 dark:text-emerald-400'
+                                                        }`}>
+                                                            {debtBreakdown.unpaidOverdueSum > 0
+                                                                ? `К оплате ${formatRub(debtBreakdown.unpaidOverdueSum)}`
+                                                                : 'Закрыто'}
+                                                        </span>
+                                                    </div>
+                                                    <div className="space-y-1 pl-2 border-l-2 border-gray-200 dark:border-gray-700">
+                                                        {debtBreakdown.overdueCharges.map(charge => (
+                                                            <div key={charge.id} className="flex items-center justify-between gap-2 text-[11px]">
+                                                                <span className="text-gray-600 dark:text-gray-300 tabular-nums truncate">
+                                                                    Месяц {charge.monthIndex}: {formatOverduePeriod(charge)}
+                                                                    {charge.note ? ` · ${charge.note}` : ''}
+                                                                </span>
+                                                                <span className={`font-mono font-semibold whitespace-nowrap tabular-nums ${
+                                                                    charge.status === 'paid'
+                                                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                                                        : charge.status === 'waived'
+                                                                        ? 'text-gray-400 line-through'
+                                                                        : 'text-rose-600 dark:text-rose-400'
+                                                                }`}>
+                                                                    {charge.status === 'paid'
+                                                                        ? `Оплачено (${formatRub(charge.amount)})`
+                                                                        : charge.status === 'waived'
+                                                                        ? `Списано (${formatRub(charge.baseAmount)})`
+                                                                        : formatRub(charge.amount)}
+                                                                </span>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                </div>
+                                            )}
+
+                                            {/* Row 3: Unpaid Additional Services */}
+                                            {debtBreakdown.unpaidServices.length > 0 && (
+                                                <div className="px-3 py-2 space-y-1.5">
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <span className="font-semibold text-gray-800 dark:text-gray-200">
+                                                            Дополнительные услуги в долг
+                                                        </span>
+                                                        <span className="font-mono font-bold text-amber-600 dark:text-amber-400 whitespace-nowrap tabular-nums">
+                                                            {formatRub(debtBreakdown.unpaidServicesSum)}
+                                                        </span>
+                                                    </div>
+                                                    <div className="space-y-1 pl-2 border-l-2 border-amber-200 dark:border-amber-800/70">
+                                                        {debtBreakdown.unpaidServices.map(srv => (
+                                                            <div key={srv.id} className="flex items-center justify-between gap-2 text-[11px]">
+                                                                <span className="text-gray-600 dark:text-gray-300 truncate">
+                                                                    {srv.title}
+                                                                </span>
+                                                                <span className="font-mono font-semibold text-amber-700 dark:text-amber-300 whitespace-nowrap tabular-nums">
+                                                                    {formatRub(srv.price)}
+                                                                </span>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                </div>
+                                            )}
+
+                                            {/* Optional Manager Note */}
+                                            {debtBreakdown.debtNote && (
+                                                <div className="px-3 py-2 text-[11px] text-gray-500 dark:text-gray-400">
+                                                    Комментарий менеджера: <span className="text-gray-700 dark:text-gray-200">{debtBreakdown.debtNote}</span>
+                                                </div>
+                                            )}
                                         </div>
                                     </div>
                                 </SectionBlock>
@@ -1196,20 +1395,34 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                                 )}
                                             </div>
 
-                                            {/* Telegram */}
-                                            <div className="flex items-center justify-between p-1.5 px-2.5 rounded-lg bg-gray-50/60 dark:bg-gray-900/30 min-h-[34px]">
+                                            {/* Telegram — clickable to open conversation */}
+                                            <div className="flex items-center justify-between gap-2 p-1.5 px-2.5 rounded-lg bg-gray-50/60 dark:bg-gray-900/30 min-h-[34px]">
                                                 <span className="text-gray-400 text-[11px]">Telegram:</span>
-                                                {client['Chat ID'] ? (
-                                                    <span 
-                                                        className="inline-flex items-center gap-1.5 font-mono font-bold text-xs text-gray-800 dark:text-gray-200"
-                                                        title={`Telegram Chat ID: ${client['Chat ID']}`}
+                                                <div className="flex items-center gap-1.5 min-w-0">
+                                                    <button
+                                                        type="button"
+                                                        onClick={handleOpenTelegramChat}
+                                                        className="inline-flex items-center gap-1.5 font-mono font-bold text-xs text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 hover:underline transition-colors truncate"
+                                                        title={client['Chat ID'] ? `Открыть переписку с клиентом (ID: ${client['Chat ID']})` : 'Открыть переписку с клиентом в чате'}
                                                     >
-                                                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 animate-pulse" />
-                                                        <span>{client['Chat ID']}</span>
-                                                    </span>
-                                                ) : (
-                                                    <span className="text-gray-400 italic text-xs">Не привязан</span>
-                                                )}
+                                                        <MessageIcon className="w-3.5 h-3.5 shrink-0" />
+                                                        <span className="truncate">
+                                                            {client['Chat ID'] ? client['Chat ID'] : 'Открыть чат'}
+                                                        </span>
+                                                    </button>
+                                                    {telegramExternalUrl && (
+                                                        <a
+                                                            href={telegramExternalUrl}
+                                                            target="_blank"
+                                                            rel="noopener noreferrer"
+                                                            className="p-0.5 rounded text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0"
+                                                            title="Открыть напрямую в приложении Telegram"
+                                                            aria-label="Открыть в Telegram"
+                                                        >
+                                                            <ArrowTopRightOnSquareIcon className="w-3.5 h-3.5" />
+                                                        </a>
+                                                    )}
+                                                </div>
                                             </div>
                                         </div>
 
@@ -1414,9 +1627,9 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                 title="Внести оплату или погасить задолженность"
                             >
                                 <BanknotesIcon className="w-4 h-4 text-white shrink-0" /> 
-                                <span className="whitespace-nowrap truncate font-extrabold">
+                                <span className="whitespace-nowrap truncate font-extrabold tabular-nums">
                                     {hasDebt 
-                                        ? `Оплатить (${new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 }).format(client['Долг'] || 0)})`
+                                        ? `Оплатить (${formatRub(effectiveDebt)})`
                                         : 'Внести оплату'
                                     }
                                 </span>
@@ -1447,12 +1660,12 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                     <span className="hidden sm:inline">Чек</span>
                                 </button>
 
-                                {/* TELEGRAM */}
+                                {/* TELEGRAM — Opens conversation with client */}
                                 <button 
                                     type="button"
-                                    onClick={handleClientMessage} 
+                                    onClick={handleOpenTelegramChat} 
                                     className="inline-flex items-center justify-center gap-1.5 py-2 px-2.5 sm:px-3 rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 font-bold text-xs min-h-[44px] min-w-[42px] transition-colors" 
-                                    title="Написать клиенту в Telegram"
+                                    title="Открыть переписку с клиентом в Telegram"
                                 >
                                     <MessageIcon className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" /> 
                                     <span className="hidden sm:inline">TG</span>
@@ -1516,6 +1729,14 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                     client={client}
                     onSwapComplete={handleSwapComplete}
                     showToast={showToast}
+                    onOpenPayment={() => {
+                        setIsSwapModalOpen(false);
+                        setIsPaymentModalOpen(true);
+                    }}
+                    onOpenDebtManagement={() => {
+                        setIsSwapModalOpen(false);
+                        setIsDebtModalOpen(true);
+                    }}
                 />
             )}
 
@@ -1529,6 +1750,99 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                     tireGroups={groups}
                     onServicesAdded={handleServicesAdded}
                 />
+            )}
+
+            {/* Debt Management & Write-off Modal */}
+            {client && (
+                <DebtManagementModal
+                    isOpen={isDebtModalOpen}
+                    onClose={() => setIsDebtModalOpen(false)}
+                    client={client}
+                    onDebtUpdated={handleDebtUpdated}
+                />
+            )}
+
+            {/* Debt Gate Dialog when attempting to issue/archive tires with unpaid debt */}
+            {isArchiveDebtGateOpen && client && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+                    <div
+                        className="fixed inset-0 bg-black/50 backdrop-blur-xs"
+                        onClick={() => setIsArchiveDebtGateOpen(false)}
+                    />
+                    <div className="relative z-10 w-full max-w-md bg-white dark:bg-gray-900 rounded-2xl border border-gray-200 dark:border-gray-800 shadow-2xl overflow-hidden">
+                        <div className="px-5 py-4 border-b border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 flex items-start justify-between gap-3">
+                            <div>
+                                <h3 className="text-base font-bold text-rose-900 dark:text-rose-200">
+                                    Выдача шин заблокирована: есть долг
+                                </h3>
+                                <p className="text-xs text-rose-700 dark:text-rose-300 mt-0.5 tabular-nums">
+                                    Перед выдачей комплекта и закрытием хранения необходимо оплатить или списать задолженность {formatRub(effectiveDebt)}.
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setIsArchiveDebtGateOpen(false)}
+                                className="p-1 rounded-lg text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-900/40"
+                            >
+                                <XMarkIcon className="w-5 h-5" />
+                            </button>
+                        </div>
+
+                        <div className="p-5 space-y-2.5 text-xs">
+                            <div className="rounded-xl border border-gray-200 dark:border-gray-800 divide-y divide-gray-100 dark:divide-gray-800">
+                                <div className="px-3 py-2 flex items-center justify-between">
+                                    <span className="text-gray-600 dark:text-gray-300">Основной договор</span>
+                                    <span className={`font-mono font-bold tabular-nums ${debtBreakdown.isBaseContractPaid ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                                        {debtBreakdown.isBaseContractPaid ? 'Оплачено' : formatRub(debtBreakdown.baseContractDebt)}
+                                    </span>
+                                </div>
+                                {debtBreakdown.unpaidOverdueSum > 0 && (
+                                    <div className="px-3 py-2 flex items-center justify-between">
+                                        <span className="text-gray-600 dark:text-gray-300">
+                                            Просрочка ({debtBreakdown.unpaidOverdueCharges.length} мес.)
+                                        </span>
+                                        <span className="font-mono font-bold text-rose-600 dark:text-rose-400 tabular-nums">
+                                            {formatRub(debtBreakdown.unpaidOverdueSum)}
+                                        </span>
+                                    </div>
+                                )}
+                                {debtBreakdown.unpaidServicesSum > 0 && (
+                                    <div className="px-3 py-2 flex items-center justify-between">
+                                        <span className="text-gray-600 dark:text-gray-300">
+                                            Доп. услуги ({debtBreakdown.unpaidServices.length})
+                                        </span>
+                                        <span className="font-mono font-bold text-amber-600 dark:text-amber-400 tabular-nums">
+                                            {formatRub(debtBreakdown.unpaidServicesSum)}
+                                        </span>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        <div className="px-5 py-3.5 bg-gray-50 dark:bg-gray-900/60 border-t border-gray-200 dark:border-gray-800 flex flex-col sm:flex-row gap-2">
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setIsArchiveDebtGateOpen(false);
+                                    setIsDebtModalOpen(true);
+                                }}
+                                className="flex-1 py-2 px-3 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 hover:bg-gray-50 dark:hover:bg-gray-700 text-xs font-semibold text-gray-700 dark:text-gray-200 transition-colors"
+                            >
+                                Изменить / Списать долг
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setIsArchiveDebtGateOpen(false);
+                                    setIsPaymentModalOpen(true);
+                                }}
+                                className="flex-1 py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors tabular-nums"
+                            >
+                                Принять оплату ({formatRub(effectiveDebt)})
+                            </button>
+                        </div>
+                    </div>
+                </div>
             )}
 
             {/* 4. MODERN ACTION SHEET MODAL ("••• Ещё действия") */}
@@ -1655,7 +1969,26 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                         type="button"
                                         onClick={() => {
                                             setIsMoreMenuOpen(false);
-                                            handleClientMessage();
+                                            setIsDebtModalOpen(true);
+                                        }}
+                                        className="w-full flex items-center gap-3 p-2.5 rounded-xl hover:bg-gray-50 dark:hover:bg-gray-800/70 text-left transition-colors group"
+                                    >
+                                        <div className="w-9 h-9 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                                            <BanknotesIcon className="w-4 h-4" />
+                                        </div>
+                                        <div className="flex-1 min-w-0">
+                                            <div className="text-xs font-bold text-gray-900 dark:text-white">Управление долгом / Списание</div>
+                                            <div className="text-[11px] text-gray-500 truncate tabular-nums">
+                                                {hasDebt ? `Текущий долг: ${formatRub(effectiveDebt)} — изменить или списать` : 'Просмотр расчётов и корректировка долга'}
+                                            </div>
+                                        </div>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setIsMoreMenuOpen(false);
+                                            handleOpenTelegramChat();
                                         }}
                                         className="w-full flex items-center gap-3 p-2.5 rounded-xl hover:bg-gray-50 dark:hover:bg-gray-800/70 text-left transition-colors group"
                                     >
@@ -1663,8 +1996,25 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                             <MessageIcon className="w-4 h-4" />
                                         </div>
                                         <div className="flex-1 min-w-0">
-                                            <div className="text-xs font-bold text-gray-900 dark:text-white">Написать клиенту в Telegram</div>
-                                            <div className="text-[11px] text-gray-500 truncate">Чат ID: {client['Chat ID'] ? client['Chat ID'] : 'Не привязан'}</div>
+                                            <div className="text-xs font-bold text-gray-900 dark:text-white">Открыть переписку в Telegram</div>
+                                            <div className="text-[11px] text-gray-500 truncate">Чат ID: {client['Chat ID'] ? client['Chat ID'] : 'Открыть диалог с клиентом'}</div>
+                                        </div>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setIsMoreMenuOpen(false);
+                                            handleClientMessage();
+                                        }}
+                                        className="w-full flex items-center gap-3 p-2.5 rounded-xl hover:bg-gray-50 dark:hover:bg-gray-800/70 text-left transition-colors group"
+                                    >
+                                        <div className="w-9 h-9 rounded-xl bg-sky-50 dark:bg-sky-950/60 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                                            <MessageIcon className="w-4 h-4" />
+                                        </div>
+                                        <div className="flex-1 min-w-0">
+                                            <div className="text-xs font-bold text-gray-900 dark:text-white">Отправить шаблон в Telegram</div>
+                                            <div className="text-[11px] text-gray-500 truncate">Быстрая отправка уведомления по готовому шаблону</div>
                                         </div>
                                     </button>
 

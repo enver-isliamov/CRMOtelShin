@@ -7,6 +7,8 @@ import {
   supabaseService, 
   isSupabaseConfigured 
 } from '../../services/supabaseClient';
+import { syncManager } from '../../services/syncManager';
+import { offlineStorage } from '../../services/offlineStorage';
 
 interface EnvVarStatus {
   name: string;
@@ -175,10 +177,17 @@ export const SupabaseDiagnostics: React.FC<{
 
     try {
       const res = await testSupabaseConnection(cleanUrl, cleanKey);
+      let finalMessage = res.message;
+      if (res.success) {
+        const flush = await syncManager.retrySync();
+        if (flush.syncedCount > 0) {
+          finalMessage = `${res.message} Автоматически отправлено из офлайн-очереди: ${flush.syncedCount}.`;
+        }
+      }
       setTestResult({
         tested: true,
         success: res.success,
-        message: res.message,
+        message: finalMessage,
         clientsCount: res.clientsCount,
         tablesFound: res.tablesFound,
       });
@@ -221,6 +230,10 @@ export const SupabaseDiagnostics: React.FC<{
 
     try {
       const res = await supabaseService.importLocalData(cleanUrl, cleanKey);
+      if (res.success) {
+        await offlineStorage.clearQueue();
+        await syncManager.notifyQueueChanged();
+      }
       setTestResult({
         tested: true,
         success: res.success,

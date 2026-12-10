@@ -3,6 +3,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, Link, useLocation } from 'react-router-dom';
 import { Client, Settings as SettingsType, MessageTemplate, Master, SavedView, UserRole } from './types';
 import { api } from './services/api';
+import { syncManager } from './services/syncManager';
 import { buildUnifiedClients } from './utils/clientGrouping';
 
 // Components
@@ -106,6 +107,11 @@ export default function App() {
   const fetchData = useCallback(async (isBackground: boolean = false) => {
     if (!isBackground) setIsLoading(true);
     try {
+      await syncManager.ensureServerConfig();
+      const syncRes = await syncManager.checkAndProcessQueue();
+      if (syncRes.syncedCount > 0) {
+        addToast(`Синхронизировано с базой из офлайн-очереди: ${syncRes.syncedCount}`, 'success');
+      }
       const [clientData, settingsData, templatesData, mastersData] = await Promise.all([
         api.fetchClients(),
         api.fetchSettings(),
@@ -145,7 +151,7 @@ export default function App() {
             <Route path="/" element={<Dashboard clients={clients} archive={archive} templates={templates} />} />
             <Route path="/clients" element={<ClientsView clients={clients} archive={archive} headers={headers} templates={templates} savedViews={savedViews} onSaveViews={handleSaveViews} refreshData={fetchData} />} />
             <Route path="/clients/:id" element={<ClientDetailsPage clients={clients} archive={archive} headers={headers} templates={templates} refreshData={fetchData} settings={settings} />} />
-            <Route path="/chat" element={<Chat clients={clients} />} />
+            <Route path="/chat" element={<Chat clients={[...clients, ...archive]} />} />
             <Route path="/add-client" element={
               <ErrorBoundary fallbackTitle="Ошибка формы добавления заказа">
                 <AddClient settings={settings} onClientAdd={() => fetchData(true)} showToast={addToast} />

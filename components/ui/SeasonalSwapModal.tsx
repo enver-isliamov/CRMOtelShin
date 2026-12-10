@@ -13,6 +13,8 @@ import {
     ArrowLeftIcon,
     PhoneIcon
 } from '../icons/Icons';
+import { computeClientDebtBreakdown, formatOverduePeriod } from '../../utils/debtBilling';
+import { formatRub } from '../../utils/additionalServices';
 
 interface SeasonalSwapModalProps {
     isOpen: boolean;
@@ -20,6 +22,8 @@ interface SeasonalSwapModalProps {
     client: Client;
     onSwapComplete: (updatedClient: Client) => void;
     showToast: (message: string, type: 'success' | 'error') => void;
+    onOpenPayment?: () => void;
+    onOpenDebtManagement?: () => void;
 }
 
 // Generate new contract number
@@ -213,8 +217,13 @@ export const SeasonalSwapModal: React.FC<SeasonalSwapModalProps> = ({
     onClose,
     client,
     onSwapComplete,
-    showToast
+    showToast,
+    onOpenPayment,
+    onOpenDebtManagement
 }) => {
+    const debtBreakdown = useMemo(() => computeClientDebtBreakdown(client), [client]);
+    const hasOutstandingDebt = debtBreakdown.totalDebt > 0;
+
     // Current outgoing set season
     const currentSeason = client['Сезон'] || 'Зима';
     const defaultIncomingSeason = currentSeason === 'Зима' ? 'Лето' : 'Зима';
@@ -477,6 +486,14 @@ export const SeasonalSwapModal: React.FC<SeasonalSwapModalProps> = ({
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         if (isSubmitting) return;
+
+        if (hasOutstandingDebt) {
+            showToast(
+                `Сначала необходимо оплатить или списать долг ${formatRub(debtBreakdown.totalDebt)}`,
+                'error'
+            );
+            return;
+        }
 
         if (configMode === 'staggered') {
             if (!frontSize.trim() || !rearSize.trim()) {
@@ -758,6 +775,75 @@ export const SeasonalSwapModal: React.FC<SeasonalSwapModalProps> = ({
 
                 {/* Form Body */}
                 <form onSubmit={handleSubmit} className="overflow-y-auto p-4 sm:p-6 space-y-5 flex-1">
+
+                    {/* DEBT PAYMENT GATE BANNER */}
+                    {hasOutstandingDebt && (
+                        <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/35 border border-rose-300 dark:border-rose-800/80 space-y-3">
+                            <div className="flex items-start justify-between gap-3">
+                                <div>
+                                    <h4 className="text-sm font-bold text-rose-900 dark:text-rose-200">
+                                        Замена и выдача заблокированы: есть неоплаченный долг
+                                    </h4>
+                                    <p className="text-xs text-rose-700 dark:text-rose-300 mt-0.5 leading-relaxed">
+                                        Чтобы выдать текущий комплект и оформить сезонную смену, сначала погасите или спишите задолженность.
+                                    </p>
+                                </div>
+                                <span className="font-mono font-black text-base text-rose-700 dark:text-rose-300 whitespace-nowrap tabular-nums">
+                                    {formatRub(debtBreakdown.totalDebt)}
+                                </span>
+                            </div>
+
+                            <div className="rounded-lg bg-white/80 dark:bg-gray-900/60 border border-rose-200/80 dark:border-rose-900/60 divide-y divide-rose-100 dark:divide-rose-900/40 text-xs">
+                                <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+                                    <span className="text-gray-700 dark:text-gray-300">Основной договор хранения</span>
+                                    <span className={`font-mono font-semibold tabular-nums ${debtBreakdown.isBaseContractPaid ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                                        {debtBreakdown.isBaseContractPaid ? 'Оплачено 100%' : formatRub(debtBreakdown.baseContractDebt)}
+                                    </span>
+                                </div>
+                                {debtBreakdown.unpaidOverdueCharges.map(charge => (
+                                    <div key={charge.id} className="px-3 py-1.5 flex items-center justify-between gap-2">
+                                        <span className="text-gray-700 dark:text-gray-300 tabular-nums truncate">
+                                            Просрочка мес. {charge.monthIndex} ({formatOverduePeriod(charge)})
+                                        </span>
+                                        <span className="font-mono font-semibold text-rose-600 dark:text-rose-400 whitespace-nowrap tabular-nums">
+                                            {formatRub(charge.amount)}
+                                        </span>
+                                    </div>
+                                ))}
+                                {debtBreakdown.unpaidServices.map(srv => (
+                                    <div key={srv.id} className="px-3 py-1.5 flex items-center justify-between gap-2">
+                                        <span className="text-gray-700 dark:text-gray-300 truncate">
+                                            Услуга: {srv.title}
+                                        </span>
+                                        <span className="font-mono font-semibold text-amber-700 dark:text-amber-300 whitespace-nowrap tabular-nums">
+                                            {formatRub(srv.price)}
+                                        </span>
+                                    </div>
+                                ))}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                {onOpenPayment && (
+                                    <button
+                                        type="button"
+                                        onClick={onOpenPayment}
+                                        className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors tabular-nums"
+                                    >
+                                        Принять оплату ({formatRub(debtBreakdown.totalDebt)})
+                                    </button>
+                                )}
+                                {onOpenDebtManagement && (
+                                    <button
+                                        type="button"
+                                        onClick={onOpenDebtManagement}
+                                        className="px-3.5 py-2 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-gray-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-800 dark:text-rose-200 text-xs font-semibold transition-colors"
+                                    >
+                                        Изменить / Списать долг
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    )}
                     
                     {/* STEP 1: CURRENT STORED SET BEING ISSUED TO CLIENT */}
                     <div className="p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/40">
@@ -1676,10 +1762,14 @@ export const SeasonalSwapModal: React.FC<SeasonalSwapModalProps> = ({
                         <Button
                             type="submit"
                             variant="primary"
-                            disabled={isSubmitting}
+                            disabled={isSubmitting || hasOutstandingDebt}
                             className="!py-2.5 px-5 font-bold"
                         >
-                            {isSubmitting ? 'Оформление...' : '✓ Подтвердить сезонную замену'}
+                            {isSubmitting
+                                ? 'Оформление...'
+                                : hasOutstandingDebt
+                                ? 'Сначала оплатите или спишите долг'
+                                : '✓ Подтвердить сезонную замену'}
                         </Button>
                     </div>
                 </form>

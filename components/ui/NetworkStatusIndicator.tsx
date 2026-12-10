@@ -10,10 +10,12 @@ export const NetworkStatusIndicator: React.FC<{ onManualSync?: () => void }> = (
     lastSyncTime: null,
     lastError: null,
     failedActions: [],
+    dbMode: 'offline',
   });
 
   const [isOpen, setIsOpen] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -36,9 +38,18 @@ export const NetworkStatusIndicator: React.FC<{ onManualSync?: () => void }> = (
 
   const handleRetry = async () => {
     setIsRetrying(true);
+    setSyncNotice(null);
     try {
-      await syncManager.retrySync();
-      if (onManualSync) onManualSync();
+      const res = await syncManager.retrySync();
+      if (res.syncedCount > 0) {
+        setSyncNotice(`Отправлено в базу: ${res.syncedCount} изм.`);
+        if (onManualSync) onManualSync();
+      } else if (res.remainingCount === 0) {
+        setSyncNotice('Очередь пуста — все данные синхронизированы.');
+        if (onManualSync) onManualSync();
+      } else {
+        setSyncNotice(`В очереди осталось: ${res.remainingCount}. Проверьте подключение Supabase.`);
+      }
     } finally {
       setIsRetrying(false);
     }
@@ -114,31 +125,45 @@ export const NetworkStatusIndicator: React.FC<{ onManualSync?: () => void }> = (
           </div>
 
           <div className="py-3 space-y-2 text-xs text-gray-600 dark:text-gray-300">
-            <div className="flex justify-between items-center">
-              <span>Хранилище данных:</span>
-              <span className="font-semibold text-gray-900 dark:text-white">
-                IndexedDB (Офлайн-кэш)
+            <div className="flex justify-between items-center gap-2">
+              <span>База данных:</span>
+              <span className={`font-semibold ${
+                status.dbMode === 'postgres' || status.dbMode === 'supabase'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}>
+                {status.dbMode === 'postgres'
+                  ? 'Supabase PostgreSQL (Vercel)'
+                  : status.dbMode === 'supabase'
+                  ? 'Supabase Cloud (Direct)'
+                  : 'Локальный кэш (Офлайн)'}
               </span>
             </div>
 
             <div className="flex justify-between items-center">
-              <span>Неотправленных изменений:</span>
-              <span className={`font-bold ${status.pendingCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600'}`}>
+              <span>В очереди отправки:</span>
+              <span className={`font-bold tabular-nums ${status.pendingCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600'}`}>
                 {status.pendingCount}
               </span>
             </div>
 
             <div className="flex justify-between items-center">
               <span>Последняя синхронизация:</span>
-              <span className="text-gray-500 dark:text-gray-400 font-mono">
+              <span className="text-gray-500 dark:text-gray-400 font-mono tabular-nums">
                 {formatLastSync(status.lastSyncTime)}
               </span>
             </div>
 
+            {syncNotice && (
+              <div className="p-2 mt-2 rounded-lg bg-blue-50 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-900 text-[11px]">
+                {syncNotice}
+              </div>
+            )}
+
             {status.lastError && (
               <div className="p-2 mt-2 rounded-lg bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-900 text-[11px]">
                 <span className="font-bold block">Последняя ошибка:</span>
-                <span className="truncate block">{status.lastError}</span>
+                <span className="break-words block">{status.lastError}</span>
               </div>
             )}
           </div>
@@ -154,7 +179,7 @@ export const NetworkStatusIndicator: React.FC<{ onManualSync?: () => void }> = (
               <svg className={`w-3.5 h-3.5 ${isRetrying || status.isSyncing ? 'animate-spin' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
               </svg>
-              <span>{isRetrying ? 'Отправка...' : 'Синхронизировать сейчас (Retry)'}</span>
+              <span>{isRetrying ? 'Отправка в базу...' : 'Отправить очередь в базу сейчас'}</span>
             </button>
 
             <Link

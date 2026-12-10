@@ -21,6 +21,7 @@ function getDbPool() {
   
   const rawConnectionString = 
     process.env.POSTGRES_URL || 
+    process.env.POSTGRES_PRISMA_URL ||
     process.env.STOREGE_POSTGRES_URL || 
     process.env.POSTGRES_URL_NON_POOLING || 
     process.env.DATABASE_URL;
@@ -153,11 +154,31 @@ export default async function handler(req: any, res: any) {
 
   // ACTION: Return public Supabase configuration if defined in Vercel Environment Variables
   if (action === 'get_public_config') {
+    const hasPg = Boolean(
+      process.env.POSTGRES_URL ||
+      process.env.POSTGRES_PRISMA_URL ||
+      process.env.STOREGE_POSTGRES_URL ||
+      process.env.POSTGRES_URL_NON_POOLING ||
+      process.env.DATABASE_URL
+    );
     return res.status(200).json({
       status: 'success',
-      supabaseUrl: process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-      supabaseKey: process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '',
-      hasPostgresUrl: !!(process.env.POSTGRES_URL || process.env.STOREGE_POSTGRES_URL || process.env.POSTGRES_URL_NON_POOLING || process.env.DATABASE_URL)
+      supabaseUrl:
+        process.env.VITE_SUPABASE_URL ||
+        process.env.SUPABASE_URL ||
+        process.env.NEXT_PUBLIC_SUPABASE_URL ||
+        '',
+      supabaseKey:
+        process.env.VITE_SUPABASE_ANON_KEY ||
+        process.env.SUPABASE_ANON_KEY ||
+        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+        process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+        process.env.SUPABASE_PUBLISHABLE_KEY ||
+        process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+        process.env.SUPABASE_KEY ||
+        '',
+      hasPostgres: hasPg,
+      hasPostgresUrl: hasPg
     });
   }
   
@@ -187,24 +208,43 @@ export default async function handler(req: any, res: any) {
         result.archive = archiveRes.rows.map(r => r.data);
         break;
 
-      case 'add':
+      case 'add': {
         const newClient = payload.client;
+        if (!newClient || !newClient.id) {
+          throw new Error('Не переданы данные клиента для добавления');
+        }
         await pool.query(
-          'INSERT INTO clients (id, contract, name, phone, status, is_archived, data) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-          [newClient.id, newClient['Договор'], newClient['Имя клиента'], newClient['Телефон'], newClient['Статус сделки'], false, JSON.stringify(newClient)]
+          `INSERT INTO clients (id, contract, name, phone, status, is_archived, data)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (id) DO UPDATE SET
+             contract = COALESCE(EXCLUDED.contract, clients.contract),
+             name = COALESCE(EXCLUDED.name, clients.name),
+             phone = COALESCE(EXCLUDED.phone, clients.phone),
+             status = COALESCE(EXCLUDED.status, clients.status),
+             is_archived = EXCLUDED.is_archived,
+             data = EXCLUDED.data,
+             updated_at = NOW()`,
+          [newClient.id, newClient['Договор'], newClient['Имя клиента'], newClient['Телефон'], newClient['Статус сделки'], Boolean(newClient.is_archived), JSON.stringify(newClient)]
         );
         await logHistory(pool, newClient.id, user, 'Клиент создан', 'Добавлен через CRM');
         await syncToGas(payload.googleSheetId, 'sync_client', { client: newClient, user });
+        result.newId = newClient.id;
         break;
+      }
 
       case 'update':
-        const updatedClient = payload.client;
-        const existingRes = await pool.query('SELECT data, contract, name, phone, status FROM clients WHERE id = $1', [updatedClient.id]);
+      case 'edit': {
+        const updatedClient = payload.client || payload.updatedClient;
+        if (!updatedClient || !updatedClient.id) {
+          throw new Error('Не передан ID клиента для обновления');
+        }
+        const existingRes = await pool.query('SELECT data, contract, name, phone, status, is_archived FROM clients WHERE id = $1', [updatedClient.id]);
         let mergedData = updatedClient;
         let contract = updatedClient['Договор'];
         let name = updatedClient['Имя клиента'];
         let phone = updatedClient['Телефон'];
         let status = updatedClient['Статус сделки'];
+        let isArchived = Boolean(updatedClient.is_archived);
 
         if (existingRes.rowCount && existingRes.rowCount > 0) {
           const oldRow = existingRes.rows[0];
@@ -213,16 +253,23 @@ export default async function handler(req: any, res: any) {
           name = name || oldRow.name || mergedData['Имя клиента'];
           phone = phone || oldRow.phone || mergedData['Телефон'];
           status = status || oldRow.status || mergedData['Статус сделки'];
-        }
+          isArchived = updatedClient.is_archived !== undefined ? Boolean(updatedClient.is_archived) : Boolean(oldRow.is_archived);
 
-        await pool.query(
-          'UPDATE clients SET contract = COALESCE($1, contract), name = COALESCE($2, name), phone = COALESCE($3, phone), status = COALESCE($4, status), data = $5, updated_at = NOW() WHERE id = $6',
-          [contract, name, phone, status, JSON.stringify(mergedData), updatedClient.id]
-        );
+          await pool.query(
+            'UPDATE clients SET contract = COALESCE($1, contract), name = COALESCE($2, name), phone = COALESCE($3, phone), status = COALESCE($4, status), is_archived = $5, data = $6, updated_at = NOW() WHERE id = $7',
+            [contract, name, phone, status, isArchived, JSON.stringify(mergedData), updatedClient.id]
+          );
+        } else {
+          await pool.query(
+            'INSERT INTO clients (id, contract, name, phone, status, is_archived, data) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+            [updatedClient.id, contract || '', name || '', phone || '', status || 'На складе', isArchived, JSON.stringify(mergedData)]
+          );
+        }
         await logHistory(pool, updatedClient.id, user, 'Данные обновлены', 'Изменено в CRM');
         await syncToGas(payload.googleSheetId, 'sync_client', { client: mergedData, user });
         result.client = mergedData;
         break;
+      }
 
       case 'delete':
         await pool.query('DELETE FROM clients WHERE id = $1', [payload.clientId]);
@@ -230,12 +277,13 @@ export default async function handler(req: any, res: any) {
         break;
 
       case 'archive':
-        await pool.query('UPDATE clients SET is_archived = TRUE WHERE id = $1', [payload.clientId]);
+        await pool.query('UPDATE clients SET is_archived = TRUE, updated_at = NOW() WHERE id = $1', [payload.clientId]);
         await logHistory(pool, payload.clientId, user, 'Заказ завершен', 'Переведен в архив');
         await syncToGas(payload.googleSheetId, 'archive', { clientId: payload.clientId, user });
         break;
 
       case 'payment':
+      case 'record_payment': {
         const clientRes = await pool.query('SELECT data FROM clients WHERE id = $1', [payload.clientId]);
         if (clientRes.rowCount === 0) {
           throw new Error('Клиент не найден');
@@ -259,8 +307,10 @@ export default async function handler(req: any, res: any) {
         result.newDebt = newDebt;
         result.message = details;
         break;
+      }
 
       case 'bulkdelete':
+      case 'bulk_delete':
         await pool.query('DELETE FROM clients WHERE id = ANY($1)', [payload.clientIds]);
         for (const id of payload.clientIds) {
           await syncToGas(payload.googleSheetId, 'sync_delete_client', { clientId: id, user });
@@ -268,20 +318,35 @@ export default async function handler(req: any, res: any) {
         break;
 
       case 'reorder':
+      case 'seasonal_swap': {
         const oldId = payload.oldClientId;
         const freshData = payload.client;
-        await pool.query('UPDATE clients SET is_archived = TRUE WHERE id = $1', [oldId]);
-        await pool.query(
-            'INSERT INTO clients (id, contract, name, phone, status, is_archived, data) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        if (oldId) {
+          await pool.query('UPDATE clients SET is_archived = TRUE, updated_at = NOW() WHERE id = $1', [oldId]);
+        }
+        if (freshData && freshData.id) {
+          await pool.query(
+            `INSERT INTO clients (id, contract, name, phone, status, is_archived, data)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (id) DO UPDATE SET
+               contract = COALESCE(EXCLUDED.contract, clients.contract),
+               name = COALESCE(EXCLUDED.name, clients.name),
+               phone = COALESCE(EXCLUDED.phone, clients.phone),
+               status = COALESCE(EXCLUDED.status, clients.status),
+               is_archived = FALSE,
+               data = EXCLUDED.data,
+               updated_at = NOW()`,
             [freshData.id, freshData['Договор'], freshData['Имя клиента'], freshData['Телефон'], freshData['Статус сделки'], false, JSON.stringify(freshData)]
-        );
-        await logHistory(pool, oldId, user, 'Заказ архивирован', 'Перенос в архив');
-        await logHistory(pool, freshData.id, user, 'Новый заказ создан', 'Повторный заказ');
-        
-        // Send 'reorder' action to GAS so it correctly moves the old row to Archive 
-        // and updates the WebBase row with the new client data.
+          );
+          await logHistory(pool, freshData.id, user, payload.newAction || 'Новый заказ создан', payload.newDetails || 'Повторный заказ');
+          result.newId = freshData.id;
+        }
+        if (oldId) {
+          await logHistory(pool, oldId, user, payload.archiveAction || 'Заказ архивирован', payload.archiveDetails || 'Перенос в архив');
+        }
         await syncToGas(payload.googleSheetId, 'reorder', { oldClientId: oldId, client: freshData, user });
         break;
+      }
 
       case 'getarchived':
         const clientLookupRes = await pool.query('SELECT phone, name, data->>\'Телефон\' as d_phone, data->>\'Имя клиента\' as d_name FROM clients WHERE id = $1', [payload.clientId]);

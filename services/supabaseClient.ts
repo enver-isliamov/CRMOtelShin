@@ -6,6 +6,7 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { Client, StorageOrder, Master, MessageTemplate, parseCurrency, parseDuration } from '../types';
 import { LocalCRMStorage } from './api';
+import { offlineStorage } from './offlineStorage';
 import { photoStorage } from '../utils/photoStorage';
 
 export interface SupabaseConfig {
@@ -15,6 +16,15 @@ export interface SupabaseConfig {
 
 let cachedClient: SupabaseClient | null = null;
 let currentConfigHash: string = '';
+let cachedServerHasPostgres: boolean | null = null;
+
+export function getServerHasPostgres(): boolean | null {
+  return cachedServerHasPostgres;
+}
+
+export function setServerHasPostgres(val: boolean): void {
+  cachedServerHasPostgres = val;
+}
 
 export function saveSupabaseConfig(url: string, key: string) {
   try {
@@ -37,7 +47,12 @@ export function saveSupabaseConfig(url: string, key: string) {
   }
 }
 
-export async function fetchServerPublicConfig(): Promise<{ supabaseUrl?: string; supabaseKey?: string; hasPostgres?: boolean }> {
+export async function fetchServerPublicConfig(): Promise<{
+  supabaseUrl?: string;
+  supabaseKey?: string;
+  hasPostgres?: boolean;
+  hasPostgresUrl?: boolean;
+}> {
   try {
     const res = await fetch('/api/crm', {
       method: 'POST',
@@ -45,12 +60,20 @@ export async function fetchServerPublicConfig(): Promise<{ supabaseUrl?: string;
       body: JSON.stringify({ action: 'get_public_config' }),
     });
     if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return {};
       const data = await res.json();
       if (data.status === 'success') {
+        const hasPg = Boolean(data.hasPostgres || data.hasPostgresUrl);
+        cachedServerHasPostgres = hasPg;
         if (data.supabaseUrl && data.supabaseKey) {
           saveSupabaseConfig(data.supabaseUrl, data.supabaseKey);
         }
-        return data;
+        return {
+          ...data,
+          hasPostgres: hasPg,
+          hasPostgresUrl: hasPg,
+        };
       }
     }
   } catch {}
@@ -82,11 +105,13 @@ export function getSupabaseConfig(): SupabaseConfig {
   }
 
   // 3. Fallback to Vite env variables
-  if (!url && typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL) {
-    url = String(import.meta.env.VITE_SUPABASE_URL).trim();
+  if (!url && typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_SUPABASE_URL) {
+    url = String((import.meta as any).env.VITE_SUPABASE_URL).trim();
   }
-  if (!key && typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY) {
-    key = String(import.meta.env.VITE_SUPABASE_ANON_KEY).trim();
+  if (!key && typeof import.meta !== 'undefined') {
+    const env = (import.meta as any).env || {};
+    const envKey = env.VITE_SUPABASE_ANON_KEY || env.VITE_SUPABASE_PUBLISHABLE_KEY;
+    if (envKey) key = String(envKey).trim();
   }
 
   return { url, key };
@@ -322,15 +347,46 @@ export const supabaseService = {
       // Also upsert order
       const orderRow = mapClientToOrderRow(c);
       if (orderRow) {
-        await client
-          .from('storage_orders')
-          .upsert(orderRow, { onConflict: 'id' })
-          .catch(e => console.warn('[Supabase] Order upsert warning:', e));
+        try {
+          await client
+            .from('storage_orders')
+            .upsert(orderRow, { onConflict: 'id' });
+        } catch (e) {
+          console.warn('[Supabase] Order upsert warning:', e);
+        }
       }
 
       return true;
     } catch (e) {
       console.warn('[Supabase] upsertClient error:', e);
+      return false;
+    }
+  },
+
+  /**
+   * Archive a client directly in Supabase
+   */
+  async archiveClient(clientId: string): Promise<boolean> {
+    const client = getSupabaseClient();
+    if (!client || !clientId) return false;
+
+    try {
+      const { error } = await client
+        .from('clients')
+        .update({ is_archived: true, updated_at: new Date().toISOString() })
+        .eq('id', clientId);
+      if (error) throw error;
+
+      try {
+        await client
+          .from('storage_orders')
+          .update({ is_archived: true, updated_at: new Date().toISOString() })
+          .eq('client_id', clientId);
+      } catch {}
+
+      return true;
+    } catch (e) {
+      console.warn('[Supabase] archiveClient error:', e);
       return false;
     }
   },
@@ -356,6 +412,130 @@ export const supabaseService = {
   },
 
   /**
+   * Bulk delete multiple clients in Supabase
+   */
+  async bulkDeleteClients(clientIds: string[]): Promise<boolean> {
+    const client = getSupabaseClient();
+    if (!client || !Array.isArray(clientIds) || clientIds.length === 0) return false;
+
+    try {
+      await client.from('storage_orders').delete().in('client_id', clientIds);
+      const { error } = await client.from('clients').delete().in('id', clientIds);
+      if (error) throw error;
+      return true;
+    } catch (e) {
+      console.warn('[Supabase] bulkDeleteClients error:', e);
+      return false;
+    }
+  },
+
+  /**
+   * Applies any queued or live CRM mutation directly to Supabase.
+   * Returns { ok, error } so callers know whether the remote write truly succeeded.
+   */
+  async applyActionToSupabase(
+    action: string,
+    payload: any = {}
+  ): Promise<{ ok: boolean; error?: string }> {
+    const client = getSupabaseClient();
+    if (!client) {
+      return { ok: false, error: 'Supabase не настроен (отсутствуют URL или API Key)' };
+    }
+
+    try {
+      switch (action) {
+        case 'add':
+        case 'update':
+        case 'edit': {
+          const clientData = payload.client || payload.updatedClient;
+          if (!clientData?.id) return { ok: false, error: 'Отсутствует ID клиента' };
+          const ok = await this.upsertClient(clientData);
+          return ok ? { ok: true } : { ok: false, error: 'Ошибка записи клиента в Supabase' };
+        }
+
+        case 'archive': {
+          const cid = payload.clientId || payload.client?.id;
+          if (!cid) return { ok: false, error: 'Отсутствует ID клиента для архивации' };
+          // Also push latest local client state if available so fields aren't stale
+          const localMatch = [...LocalCRMStorage.getClients(), ...LocalCRMStorage.getArchive()].find(
+            c => c.id === cid
+          );
+          if (localMatch) {
+            const ok = await this.upsertClient({ ...localMatch, is_archived: true });
+            if (ok) return { ok: true };
+          }
+          const ok = await this.archiveClient(cid);
+          return ok ? { ok: true } : { ok: false, error: 'Ошибка архивации клиента в Supabase' };
+        }
+
+        case 'payment':
+        case 'record_payment': {
+          const cid = payload.clientId || payload.client?.id;
+          if (!cid) return { ok: false, error: 'Отсутствует ID клиента для оплаты' };
+          const localMatch = [...LocalCRMStorage.getClients(), ...LocalCRMStorage.getArchive()].find(
+            c => c.id === cid
+          );
+          if (localMatch) {
+            const ok = await this.upsertClient(localMatch);
+            return ok ? { ok: true } : { ok: false, error: 'Ошибка записи оплаты в Supabase' };
+          }
+          // Fallback: fetch from Supabase, decrement debt, upsert
+          const { data: row, error: fetchErr } = await client
+            .from('clients')
+            .select('*')
+            .eq('id', cid)
+            .single();
+          if (fetchErr || !row) {
+            return { ok: false, error: fetchErr?.message || 'Клиент не найден в Supabase' };
+          }
+          const mapped = mapRowToClient(row);
+          const nextDebt = Math.max(0, Number(mapped['Долг'] || 0) - Number(payload.amount || 0));
+          const ok = await this.upsertClient({ ...mapped, 'Долг': nextDebt });
+          return ok ? { ok: true } : { ok: false, error: 'Ошибка обновления долга в Supabase' };
+        }
+
+        case 'reorder':
+        case 'seasonal_swap': {
+          if (payload.oldClientId) {
+            await this.archiveClient(payload.oldClientId);
+          }
+          const fresh = payload.client || payload.updatedClient;
+          if (fresh?.id) {
+            const ok = await this.upsertClient({ ...fresh, is_archived: false });
+            return ok ? { ok: true } : { ok: false, error: 'Ошибка сохранения нового сезона в Supabase' };
+          }
+          return { ok: true };
+        }
+
+        case 'delete': {
+          const cid = payload.clientId;
+          if (!cid) return { ok: false, error: 'Отсутствует ID клиента для удаления' };
+          const ok = await this.deleteClient(cid);
+          return ok ? { ok: true } : { ok: false, error: 'Ошибка удаления клиента в Supabase' };
+        }
+
+        case 'bulkdelete':
+        case 'bulk_delete': {
+          const ids: string[] = Array.isArray(payload.clientIds) ? payload.clientIds : [];
+          if (ids.length === 0) return { ok: true };
+          const ok = await this.bulkDeleteClients(ids);
+          return ok ? { ok: true } : { ok: false, error: 'Ошибка массового удаления в Supabase' };
+        }
+
+        case 'import': {
+          const res = await this.importLocalData();
+          return res.success ? { ok: true } : { ok: false, error: res.message };
+        }
+
+        default:
+          return { ok: false, error: `Действие ${action} требует серверный API` };
+      }
+    } catch (e: any) {
+      return { ok: false, error: e?.message || 'Ошибка Supabase' };
+    }
+  },
+
+  /**
    * Bulk import all local CRM data into Supabase
    */
   async importLocalData(overrideUrl?: string, overrideKey?: string): Promise<{ success: boolean; count: number; message: string }> {
@@ -374,8 +554,8 @@ export const supabaseService = {
     // Fallback if local storage was somehow cleared
     if (!active || active.length === 0) {
       try {
-        active = await offlineStorage.getClients();
-        archive = await offlineStorage.getArchive();
+        active = await offlineStorage.getCachedClients();
+        archive = await offlineStorage.getCachedArchive();
       } catch {}
     }
 
@@ -387,7 +567,9 @@ export const supabaseService = {
 
     try {
       const rows = all.map(mapClientToRow);
-      const orders = all.map(mapClientToOrderRow).filter(Boolean);
+      const orders = all
+        .map(mapClientToOrderRow)
+        .filter((o): o is NonNullable<ReturnType<typeof mapClientToOrderRow>> => Boolean(o));
 
       // Insert in chunks of 50
       const chunkSize = 50;
@@ -399,11 +581,14 @@ export const supabaseService = {
 
       for (let i = 0; i < orders.length; i += chunkSize) {
         const chunk = orders.slice(i, i + chunkSize);
-        await client.from('storage_orders').upsert(chunk, { onConflict: 'id' }).catch(() => {});
+        try {
+          await client.from('storage_orders').upsert(chunk, { onConflict: 'id' });
+        } catch {}
       }
 
       // Also ensure offline IndexedDB cache is hot
-      await offlineStorage.cacheClients(active, archive).catch(() => {});
+      await offlineStorage.cacheClients(active).catch(() => {});
+      await offlineStorage.cacheArchive(archive).catch(() => {});
 
       return {
         success: true,
