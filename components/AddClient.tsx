@@ -1,7 +1,7 @@
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { Client, Settings, TireGroup, PRICE_BY_DIAMETER, DEFAULT_PRICE, parseDate } from '../types';
+import { Client, OrderServiceItem, Settings, TireGroup, PRICE_BY_DIAMETER, DEFAULT_PRICE, parseDate } from '../types';
 import { api } from '../services/api';
 import { Button } from './ui/Button';
 import { Toast } from './ui/Toast';
@@ -9,6 +9,17 @@ import { Input } from './ui/Input';
 import { Card } from './ui/Card';
 import { MultiTireInput } from './ui/MultiTireInput';
 import { ImageUpload } from './ui/ImageUpload';
+import { AdditionalServicesSelector } from './ui/AdditionalServicesSelector';
+import {
+    buildLegacyServiceFlags,
+    calculateServicesTotal,
+    extractClientServices,
+    formatRub,
+    formatServicesForTelegram,
+    getWashTierFromGroups,
+    mergeServicesIntoMetadata,
+    WASH_PRICE_BY_TIER,
+} from '../utils/additionalServices';
 
 import { UserIcon, TireIcon, CreditCardIcon, ArrowLeftIcon, CheckIcon, PhoneIcon, MapPinIcon, ChatIcon, BanknotesIcon, WarehouseIcon, CalendarDaysIcon, CurrencyRubleIcon } from './icons/Icons';
 import { RussianCarPlateBadge } from './ui/CarPlateBadge';
@@ -86,7 +97,12 @@ const generateContractNumber = () => {
     return `${year}${month}${day}-${hours}${minutes}${seconds}`;
 }
 
-const calculateAllFields = (baseData: Partial<Client>, tireGroups: TireGroup[], draftGroup: TireGroup | null): Partial<Client> => {
+const calculateAllFields = (
+    baseData: Partial<Client>,
+    tireGroups: TireGroup[],
+    draftGroup: TireGroup | null,
+    selectedServices: OrderServiceItem[]
+): Partial<Client> => {
     const nextState = { ...baseData };
 
     // 1. Calculate dates (if Start date or Duration changes, which are in baseData)
@@ -156,12 +172,15 @@ const calculateAllFields = (baseData: Partial<Client>, tireGroups: TireGroup[], 
     nextState['Наличие дисков'] = anyRims ? 'Да' : 'Нет';
     if (combinedDot) nextState['DOT-код'] = combinedDot.trim();
 
-    // 3. Total Amount Calculation
-    let totalAmount = totalMonthlyPrice * storageMonths;
+    // 3. Total Amount Calculation (Storage + Additional Services)
+    const servicesTotal = calculateServicesTotal(selectedServices);
+    const totalAmount = totalMonthlyPrice * storageMonths + servicesTotal;
 
-    if (nextState['Услуга: Мойка']) totalAmount += 200;
-    if (nextState['Услуга: Упаковка']) totalAmount += 350;
-    
+    const legacyFlags = buildLegacyServiceFlags(selectedServices);
+    nextState['Услуга: Вывоз'] = legacyFlags['Услуга: Вывоз'];
+    nextState['Услуга: Мойка'] = legacyFlags['Услуга: Мойка'];
+    nextState['Услуга: Упаковка'] = legacyFlags['Услуга: Упаковка'];
+
     nextState['Общая сумма'] = totalAmount;
 
     if (!nextState['Договор']) {
@@ -402,6 +421,7 @@ export const AddClient: React.FC<{
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [tireGroups, setTireGroups] = useState<TireGroup[]>([]);
     const [draftGroup, setDraftGroup] = useState<TireGroup | null>(null);
+    const [selectedServices, setSelectedServices] = useState<OrderServiceItem[]>([]);
     
     const [formData, setFormData] = useState<Partial<Client>>(() => {
         return getInitialState(mode, sourceClient);
@@ -410,11 +430,40 @@ export const AddClient: React.FC<{
     const [isInitialized, setIsInitialized] = useState(false);
     const justLoadedRef = useRef(false);
 
+    // Recommended wash tier auto-detected from entered tire groups
+    const washInfo = useMemo(
+        () => getWashTierFromGroups(tireGroups, draftGroup, formData['Размер шин']),
+        [tireGroups, draftGroup, formData['Размер шин']]
+    );
+
+    // Auto-sync wash complex price/tier when tire diameter changes (unless user overrode price manually)
+    useEffect(() => {
+        setSelectedServices(prev => {
+            const washIdx = prev.findIndex(s => s.serviceId === 'wash_complex');
+            if (washIdx === -1) return prev;
+            const currentWash = prev[washIdx];
+            if (currentWash.isCustomPrice) return prev;
+            const targetPrice = WASH_PRICE_BY_TIER[washInfo.tier];
+            if (currentWash.tier === washInfo.tier && currentWash.price === targetPrice) return prev;
+
+            const next = [...prev];
+            next[washIdx] = {
+                ...currentWash,
+                tier: washInfo.tier,
+                title: `Комплекс «Мойка + Сушка + Чернение» (${washInfo.tier.replace('-', '–')})`,
+                defaultPrice: targetPrice,
+                price: targetPrice,
+            };
+            return next;
+        });
+    }, [washInfo.tier]);
+
     // CRITICAL FIX: Reset form when switching between clients (e.g. creating new order for A then B)
     useEffect(() => {
         setFormData(getInitialState(mode, sourceClient));
         setTireGroups([]);
         setDraftGroup(null);
+        setSelectedServices([]);
         setIsInitialized(false);
         justLoadedRef.current = false;
     }, [mode, sourceClient?.id]);
@@ -423,6 +472,11 @@ export const AddClient: React.FC<{
         // If we are editing or reordering, we try to restore tire groups from the source client
         if (sourceClient && tireGroups.length === 0 && !isInitialized) {
             const extractedGroups = parseGroupsFromClient(sourceClient);
+            const restoredServices = mode === 'edit' ? extractClientServices(sourceClient) : [];
+            if (restoredServices.length > 0) {
+                setSelectedServices(restoredServices);
+            }
+
             if (extractedGroups.length > 0) {
                 setTireGroups(extractedGroups);
                 
@@ -432,8 +486,10 @@ export const AddClient: React.FC<{
                     justLoadedRef.current = true;
                 } else {
                     // For reorder, we want to recalc immediately based on the restored tires + new defaults
-                    setFormData(prev => calculateAllFields(prev, extractedGroups, null));
+                    setFormData(prev => calculateAllFields(prev, extractedGroups, null, restoredServices));
                 }
+            } else if (mode === 'edit') {
+                justLoadedRef.current = true;
             }
             
             // Restore description note if present in metadata
@@ -441,20 +497,13 @@ export const AddClient: React.FC<{
                 try {
                     const parsed = JSON.parse(sourceClient.metadata);
                     if (parsed.note) setDescription(parsed.note);
-                    if (parsed.services) {
-                        handleChange({
-                            'Услуга: Вывоз': parsed.services.delivery,
-                            'Услуга: Мойка': parsed.services.wash,
-                            'Услуга: Упаковка': parsed.services.package,
-                        });
-                    }
                 } catch(e) {}
             }
             setIsInitialized(true);
         }
     }, [sourceClient, mode, isInitialized]);
 
-    // Recalculate fields whenever tire groups change
+    // Recalculate fields whenever tire groups, dates, or additional services change
     useEffect(() => {
         // Skip recalculation if we just loaded the data in Edit mode (preserving existing DB values)
         if (justLoadedRef.current) {
@@ -462,8 +511,8 @@ export const AddClient: React.FC<{
             return;
         }
 
-        setFormData(prev => calculateAllFields(prev, tireGroups, draftGroup));
-    }, [tireGroups, draftGroup, formData['Срок'], formData['Начало'], formData['Услуга: Мойка'], formData['Услуга: Упаковка']]);
+        setFormData(prev => calculateAllFields(prev, tireGroups, draftGroup, selectedServices));
+    }, [tireGroups, draftGroup, formData['Срок'], formData['Начало'], selectedServices]);
 
     const [description, setDescription] = useState('');
     const [filesToUpload, setFilesToUpload] = useState<File[]>([]);
@@ -523,11 +572,8 @@ ${g.count}шт • ${g.brand} ${g.model}
             tiresDetails = (client['Заказ - QR'] || '').split('||JSON:')[0];
         }
 
-        const services = [];
-        if (client['Услуга: Вывоз']) services.push('🚚 Вывоз');
-        if (client['Услуга: Мойка']) services.push('🚿 Мойка');
-        if (client['Услуга: Упаковка']) services.push('🧧 Упаковка');
-        const servicesLine = services.length > 0 ? `\n<b>Доп. услуги:</b> ${services.join(', ')}` : '';
+        const servicesBlock = formatServicesForTelegram(selectedServices);
+        const servicesLine = servicesBlock ? `\n\n<b>Дополнительные услуги:</b>\n${servicesBlock}` : '';
 
         const title = mode === 'edit' ? '✏️ ИЗМЕНЕНИЕ ЗАКАЗА' : '✅✅✅ НОВЫЙ ЗАКАЗ ✅✅✅';
 
@@ -605,18 +651,16 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>Долг:</b> ${formatCurrency(cli
 
         dataForSubmission['Заказ - QR'] = fullReadable;
 
-        const services = {
-            delivery: !!dataForSubmission['Услуга: Вывоз'],
-            wash: !!dataForSubmission['Услуга: Мойка'],
-            package: !!dataForSubmission['Услуга: Упаковка']
-        };
+        const legacyFlags = buildLegacyServiceFlags(selectedServices);
+        dataForSubmission['Услуга: Вывоз'] = legacyFlags['Услуга: Вывоз'];
+        dataForSubmission['Услуга: Мойка'] = legacyFlags['Услуга: Мойка'];
+        dataForSubmission['Услуга: Упаковка'] = legacyFlags['Услуга: Упаковка'];
 
-        const jsonPayload = JSON.stringify({ 
-            groups: tireGroups, 
-            note: description,
-            services: services 
-        });
-        dataForSubmission.metadata = jsonPayload;
+        dataForSubmission.metadata = mergeServicesIntoMetadata(
+            dataForSubmission.metadata,
+            selectedServices,
+            { groups: tireGroups, note: description }
+        );
 
         if (!dataForSubmission['DOT-код']) {
              dataForSubmission['DOT-код'] = tireGroups.map(g => g.dot).filter(Boolean).join(' / ');
@@ -1003,38 +1047,12 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>Долг:</b> ${formatCurrency(cli
                                 }))}
                             />
 
-                            <div className="pt-2 border-t border-gray-100 dark:border-gray-800">
-                                <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-3">
-                                    Дополнительные услуги
-                                </h4>
-                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                                    <ServiceCheckboxCard 
-                                        name="Услуга: Вывоз" 
-                                        checked={!!formData['Услуга: Вывоз']} 
-                                        onChange={handleInputChange} 
-                                        title="Вывоз шин" 
-                                        price="0 ₽" 
-                                        isFree={true}
-                                        icon="🚚" 
-                                    />
-                                    <ServiceCheckboxCard 
-                                        name="Услуга: Мойка" 
-                                        checked={!!formData['Услуга: Мойка']} 
-                                        onChange={handleInputChange} 
-                                        title="Мойка колёс" 
-                                        price="200 ₽" 
-                                        icon="🚿" 
-                                    />
-                                    <ServiceCheckboxCard 
-                                        name="Услуга: Упаковка" 
-                                        checked={!!formData['Услуга: Упаковка']} 
-                                        onChange={handleInputChange} 
-                                        title="Упаковка в пакеты" 
-                                        price="350 ₽" 
-                                        icon="📦" 
-                                    />
-                                </div>
-                            </div>
+                            <AdditionalServicesSelector
+                                selectedServices={selectedServices}
+                                onChange={setSelectedServices}
+                                recommendedWashTier={washInfo.tier}
+                                detectedDiameter={washInfo.detectedDiameter}
+                            />
                         </div>
                     </Card>
 
@@ -1266,37 +1284,32 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>Долг:</b> ${formatCurrency(cli
                                         </div>
                                     )}
 
-                                    {formData['Услуга: Вывоз'] && (
-                                        <div className="flex justify-between items-center py-1 border-b border-gray-100/80 dark:border-gray-800/80">
-                                            <span className="flex items-center gap-1.5">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                                                <span>Вывоз шин курьером</span>
-                                            </span>
-                                            <span className="font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 rounded text-xs border border-emerald-200 dark:border-emerald-800">
-                                                0 ₽ (Бесплатно)
-                                            </span>
+                                    {selectedServices.map(srv => (
+                                        <div
+                                            key={srv.id}
+                                            className="flex justify-between items-baseline gap-3 py-1.5 border-b border-gray-100/80 dark:border-gray-800/80"
+                                        >
+                                            <div className="min-w-0">
+                                                <span className="text-gray-800 dark:text-gray-200 font-medium">
+                                                    {srv.title}
+                                                </span>
+                                                {srv.note && (
+                                                    <span className="block text-xs text-gray-500 dark:text-gray-400 truncate">
+                                                        {srv.note}
+                                                    </span>
+                                                )}
+                                            </div>
+                                            {srv.isFree || srv.price === 0 ? (
+                                                <span className="font-semibold text-emerald-600 dark:text-emerald-400 text-xs whitespace-nowrap shrink-0">
+                                                    Бесплатно
+                                                </span>
+                                            ) : (
+                                                <span className="font-semibold text-gray-900 dark:text-white font-mono tabular-nums whitespace-nowrap shrink-0">
+                                                    + {formatRub(srv.price)}
+                                                </span>
+                                            )}
                                         </div>
-                                    )}
-
-                                    {formData['Услуга: Мойка'] && (
-                                        <div className="flex justify-between items-center py-1 border-b border-gray-100/80 dark:border-gray-800/80">
-                                            <span className="flex items-center gap-1.5">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-blue-500"></span>
-                                                <span>Мойка комплекта колёс</span>
-                                            </span>
-                                            <span className="font-semibold text-gray-900 dark:text-white">+ 200 ₽</span>
-                                        </div>
-                                    )}
-
-                                    {formData['Услуга: Упаковка'] && (
-                                        <div className="flex justify-between items-center py-1 border-b border-gray-100/80 dark:border-gray-800/80">
-                                            <span className="flex items-center gap-1.5">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-blue-500"></span>
-                                                <span>Упаковка шин в пакеты</span>
-                                            </span>
-                                            <span className="font-semibold text-gray-900 dark:text-white">+ 350 ₽</span>
-                                        </div>
-                                    )}
+                                    ))}
                                 </div>
 
                                 {/* Big Total Banner */}

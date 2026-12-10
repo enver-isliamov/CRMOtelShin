@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
-import { Client, MessageTemplate, TireGroup, formatDateForDisplay, parseDate, Settings, checkStorageExpiry } from '../types';
-import { api } from '../services/api';
+import { Client, MessageTemplate, OrderServiceItem, TireGroup, formatDateForDisplay, parseDate, Settings, checkStorageExpiry } from '../types';
+import { api, LocalCRMStorage } from '../services/api';
 import { Button } from './ui/Button';
 import { Toast } from './ui/Toast';
 import { PhotoGallery } from './ui/PhotoGallery';
@@ -9,7 +9,17 @@ import { Lightbox } from './ui/Lightbox';
 import { OrderHistory, OrderStatusBadge } from './ui/Timeline';
 import { PaymentModal } from './ui/PaymentModal';
 import { SeasonalSwapModal } from './ui/SeasonalSwapModal';
+import { AddServiceModal } from './ui/AddServiceModal';
 import { RussianCarPlateBadge } from './ui/CarPlateBadge';
+import {
+    buildLegacyServiceFlags,
+    calculateServicesTotal,
+    extractClientServices,
+    formatRub,
+    formatServicesForTelegram,
+    formatServicesPlainText,
+    mergeServicesIntoMetadata,
+} from '../utils/additionalServices';
 
 // --- CANONICAL ICONS ---
 import { 
@@ -287,12 +297,118 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
     const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
     const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
     const [isSwapModalOpen, setIsSwapModalOpen] = useState(false);
+    const [isAddServiceModalOpen, setIsAddServiceModalOpen] = useState(false);
+    const [serviceBusyId, setServiceBusyId] = useState<string | null>(null);
+    const [confirmRemoveServiceId, setConfirmRemoveServiceId] = useState<string | null>(null);
     const [selectedLightboxUrl, setSelectedLightboxUrl] = useState<string | null>(null);
     const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
 
     const handleSwapComplete = (updatedClient: Client) => {
         setClient(updatedClient);
         refreshData();
+    };
+
+    const handleServicesAdded = (
+        updatedClient: Client,
+        addedItems: OrderServiceItem[],
+        paymentMode: 'paid' | 'debt'
+    ) => {
+        setClient(updatedClient);
+        refreshData();
+        const addedSum = calculateServicesTotal(addedItems);
+        const detail =
+            addedSum === 0
+                ? 'Бесплатно'
+                : paymentMode === 'paid'
+                ? `+${formatRub(addedSum)} (оплачено)`
+                : `+${formatRub(addedSum)} (в долг)`;
+        showToast(`Добавлено услуг: ${addedItems.length} · ${detail}`, 'success');
+    };
+
+    const handleMarkServicePaid = async (service: OrderServiceItem) => {
+        if (!client || serviceBusyId) return;
+        setServiceBusyId(service.id);
+        try {
+            const currentList = extractClientServices(client);
+            const nextList = currentList.map(s =>
+                s.id === service.id ? { ...s, isPaid: true } : s
+            );
+            const currentDebt = Number(client['Долг'] || 0);
+            const nextDebt = Math.max(0, currentDebt - service.price);
+            const legacyFlags = buildLegacyServiceFlags(nextList);
+            const nextStatus =
+                nextDebt === 0 && (client['Статус сделки'] === 'Частичная оплата' || client['Статус сделки'] === 'Без оплаты')
+                    ? 'Оплачено'
+                    : client['Статус сделки'];
+
+            const updatedClient: Client = {
+                ...client,
+                'Долг': nextDebt,
+                'Статус сделки': nextStatus,
+                'Услуга: Вывоз': legacyFlags['Услуга: Вывоз'],
+                'Услуга: Мойка': legacyFlags['Услуга: Мойка'],
+                'Услуга: Упаковка': legacyFlags['Услуга: Упаковка'],
+                metadata: mergeServicesIntoMetadata(client.metadata, nextList),
+            };
+
+            await api.updateClient(updatedClient);
+            LocalCRMStorage.logHistory(
+                client.id,
+                'Admin',
+                'Оплата доп. услуги',
+                `${service.title} (${formatRub(service.price)}) отмечена как оплаченная`
+            );
+            setClient(updatedClient);
+            await refreshData();
+            showToast(`Услуга «${service.title}» отмечена как оплаченная`, 'success');
+        } catch (err: any) {
+            showToast(err?.message || 'Ошибка при обновлении статуса оплаты', 'error');
+        } finally {
+            setServiceBusyId(null);
+        }
+    };
+
+    const handleRemoveService = async (service: OrderServiceItem) => {
+        if (!client || serviceBusyId) return;
+        setServiceBusyId(service.id);
+        try {
+            const currentList = extractClientServices(client);
+            const nextList = currentList.filter(s => s.id !== service.id);
+            const legacyFlags = buildLegacyServiceFlags(nextList);
+
+            const priceDelta = service.isFree ? 0 : Math.max(0, Number(service.price) || 0);
+            const nextTotal = Math.max(0, Number(client['Общая сумма'] || 0) - priceDelta);
+            const shouldReduceDebt = !service.isFree && service.isPaid === false;
+            const nextDebt = shouldReduceDebt
+                ? Math.max(0, Number(client['Долг'] || 0) - priceDelta)
+                : Number(client['Долг'] || 0);
+
+            const updatedClient: Client = {
+                ...client,
+                'Общая сумма': nextTotal,
+                'Долг': nextDebt,
+                'Услуга: Вывоз': legacyFlags['Услуга: Вывоз'],
+                'Услуга: Мойка': legacyFlags['Услуга: Мойка'],
+                'Услуга: Упаковка': legacyFlags['Услуга: Упаковка'],
+                metadata: mergeServicesIntoMetadata(client.metadata, nextList),
+            };
+
+            await api.updateClient(updatedClient);
+            LocalCRMStorage.logHistory(
+                client.id,
+                'Admin',
+                'Удалена доп. услуга',
+                `${service.title} (${service.isFree || priceDelta === 0 ? 'Бесплатно' : `-${formatRub(priceDelta)}`})`
+            );
+            setClient(updatedClient);
+            setConfirmRemoveServiceId(null);
+            await refreshData();
+            showToast(`Услуга «${service.title}» удалена`, 'success');
+        } catch (err: any) {
+            showToast(err?.message || 'Не удалось удалить услугу', 'error');
+        } finally {
+            setServiceBusyId(null);
+        }
     };
 
     useEffect(() => {
@@ -336,6 +452,8 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
                     }
                     content = content.replace(new RegExp(`{{${key}}}`, 'g'), String(value || ''));
                 });
+                const formattedServices = formatServicesPlainText(extractClientServices(client));
+                content = content.replace(/{{Доп\. услуги}}/g, formattedServices);
                 setPreview(content);
             }
         }
@@ -453,6 +571,12 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
             tiresText = (client['Заказ - QR'] || '').split('||JSON:')[0];
         }
 
+        const servicesList = extractClientServices(client);
+        const servicesTelegramBlock = formatServicesForTelegram(servicesList);
+        const servicesSection = servicesTelegramBlock
+            ? `\n\n<b>Дополнительные услуги:</b>\n${servicesTelegramBlock}`
+            : '';
+
         const receiptHtml = `
 <b>📃 ДЕТАЛИ ЗАКАЗА (ДОГОВОР)</b>
 
@@ -465,7 +589,7 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
 (с ${formatDateForDisplay(client['Начало'])} по ${formatDateForDisplay(client['Окончание'])})
 
 - - - - - - - - - - - - - -
-${tiresText}
+${tiresText}${servicesSection}
 - - - - - - - - - - - - - -
 
 💰 <b>Сумма заказа:</b> ${formatCurrency(client['Общая сумма'])}
@@ -518,6 +642,8 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
     const isTiresOut = client?.hasActiveStorage === false || client?.['Склад хранения'] === 'У Клиента' || client?.['Статус сделки'] === 'Шины у клиента';
     const expiryInfo = isTiresOut ? null : getRemainingDaysInfo(client['Окончание']);
     const groups = getTireGroups(client);
+    const clientServices = extractClientServices(client);
+    const clientServicesSum = calculateServicesTotal(clientServices);
     const ordersCount = client?.ordersCount || client?.orders?.length || 1;
 
     // Initials for avatar
@@ -888,26 +1014,148 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                             />
                                         )}
 
-                                        {/* Minimalist Extra Services Strip */}
-                                        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-gray-100 dark:border-gray-700/70 text-xs">
-                                            <span className="text-[10px] font-bold text-gray-400 uppercase mr-1">Услуги:</span>
-                                            {client['Услуга: Мойка'] && (
-                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-semibold text-[11px] whitespace-nowrap">
-                                                    🚿 Мойка шин
-                                                </span>
-                                            )}
-                                            {client['Услуга: Упаковка'] && (
-                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900 font-semibold text-[11px] whitespace-nowrap">
-                                                    📦 Упаковка в пакеты
-                                                </span>
-                                            )}
-                                            {client['Услуга: Вывоз'] && (
-                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-900 font-semibold text-[11px] whitespace-nowrap">
-                                                    🚚 Вывоз и доставка
-                                                </span>
-                                            )}
-                                            {!client['Услуга: Мойка'] && !client['Услуга: Упаковка'] && !client['Услуга: Вывоз'] && (
-                                                <span className="text-gray-400 text-xs italic">Без дополнительных услуг</span>
+                                        {/* Additional Services Section (otelshin.ru) */}
+                                        <div className="pt-3 border-t border-gray-200/80 dark:border-gray-700/70 space-y-2.5">
+                                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                                                <div className="flex items-baseline gap-2 min-w-0">
+                                                    <span className="text-xs font-bold text-gray-800 dark:text-gray-200">
+                                                        Дополнительные услуги
+                                                    </span>
+                                                    {clientServices.length > 0 && (
+                                                        <span className="text-xs text-gray-500 dark:text-gray-400 tabular-nums whitespace-nowrap">
+                                                            {clientServices.length} · {clientServicesSum > 0 ? formatRub(clientServicesSum) : 'Бесплатно'}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setIsAddServiceModalOpen(true)}
+                                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                                                >
+                                                    <span>+ Добавить услугу</span>
+                                                </button>
+                                            </div>
+
+                                            {clientServices.length > 0 ? (
+                                                <div className="divide-y divide-gray-100 dark:divide-gray-700/70 border border-gray-200/80 dark:border-gray-700/80 rounded-xl bg-gray-50/50 dark:bg-gray-900/30">
+                                                    {clientServices.map(srv => {
+                                                        const isBusy = serviceBusyId === srv.id;
+                                                        const isConfirming = confirmRemoveServiceId === srv.id;
+                                                        const showPayAction = !srv.isFree && srv.price > 0 && srv.isPaid === false && hasDebt;
+                                                        return (
+                                                            <div
+                                                                key={srv.id}
+                                                                className="px-3 py-2.5 flex items-start justify-between gap-3"
+                                                            >
+                                                                <div className="min-w-0 flex-1">
+                                                                    <div className="text-xs sm:text-sm font-semibold text-gray-900 dark:text-white leading-snug">
+                                                                        {srv.title}
+                                                                    </div>
+                                                                    <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 mt-0.5 text-[11px] text-gray-500 dark:text-gray-400">
+                                                                        {srv.isFree || srv.price === 0 ? (
+                                                                            <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                                                                                Бесплатно
+                                                                            </span>
+                                                                        ) : srv.isPaid === false ? (
+                                                                            <span className="font-medium text-amber-600 dark:text-amber-400">
+                                                                                В долг
+                                                                            </span>
+                                                                        ) : srv.isPaid === true ? (
+                                                                            <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                                                                                Оплачено
+                                                                            </span>
+                                                                        ) : (
+                                                                            <span>В составе заказа</span>
+                                                                        )}
+                                                                        {srv.addedAt && (
+                                                                            <>
+                                                                                <span aria-hidden="true">·</span>
+                                                                                <span className="tabular-nums">
+                                                                                    {formatDateForDisplay(srv.addedAt)}
+                                                                                </span>
+                                                                            </>
+                                                                        )}
+                                                                        {srv.note && (
+                                                                            <>
+                                                                                <span aria-hidden="true">·</span>
+                                                                                <span className="text-gray-600 dark:text-gray-300 truncate max-w-[240px]">
+                                                                                    {srv.note}
+                                                                                </span>
+                                                                            </>
+                                                                        )}
+                                                                    </div>
+                                                                </div>
+
+                                                                <div className="flex items-center gap-2 shrink-0">
+                                                                    <span
+                                                                        className={`text-xs sm:text-sm font-bold font-mono tabular-nums whitespace-nowrap ${
+                                                                            srv.isFree || srv.price === 0
+                                                                                ? 'text-emerald-600 dark:text-emerald-400'
+                                                                                : 'text-gray-900 dark:text-white'
+                                                                        }`}
+                                                                    >
+                                                                        {srv.isFree || srv.price === 0 ? '0 ₽' : formatRub(srv.price)}
+                                                                    </span>
+
+                                                                    {showPayAction && !isConfirming && (
+                                                                        <button
+                                                                            type="button"
+                                                                            disabled={isBusy}
+                                                                            onClick={() => handleMarkServicePaid(srv)}
+                                                                            className="px-2 py-1 rounded-md border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-50"
+                                                                            title="Отметить услугу как оплаченную и уменьшить долг"
+                                                                        >
+                                                                            Оплатить
+                                                                        </button>
+                                                                    )}
+
+                                                                    {isConfirming ? (
+                                                                        <div className="flex items-center gap-1">
+                                                                            <button
+                                                                                type="button"
+                                                                                disabled={isBusy}
+                                                                                onClick={() => handleRemoveService(srv)}
+                                                                                className="px-2 py-1 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-50"
+                                                                            >
+                                                                                Удалить
+                                                                            </button>
+                                                                            <button
+                                                                                type="button"
+                                                                                disabled={isBusy}
+                                                                                onClick={() => setConfirmRemoveServiceId(null)}
+                                                                                className="px-2 py-1 rounded-md border border-gray-300 dark:border-gray-600 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 text-[11px] font-medium transition-colors whitespace-nowrap"
+                                                                            >
+                                                                                Отмена
+                                                                            </button>
+                                                                        </div>
+                                                                    ) : (
+                                                                        <button
+                                                                            type="button"
+                                                                            disabled={isBusy}
+                                                                            onClick={() => setConfirmRemoveServiceId(srv.id)}
+                                                                            className="p-1 rounded-md text-gray-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors disabled:opacity-50"
+                                                                            title="Удалить услугу из заказа"
+                                                                            aria-label={`Удалить услугу ${srv.title}`}
+                                                                        >
+                                                                            <XMarkIcon className="w-3.5 h-3.5" />
+                                                                        </button>
+                                                                    )}
+                                                                </div>
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+                                            ) : (
+                                                <div className="py-3 px-3.5 rounded-xl border border-dashed border-gray-200 dark:border-gray-700 text-xs text-gray-500 dark:text-gray-400 flex items-center justify-between gap-2 flex-wrap">
+                                                    <span>Дополнительные услуги (мойка, пакеты, доставка) пока не подключены.</span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setIsAddServiceModalOpen(true)}
+                                                        className="text-primary-600 dark:text-primary-400 font-semibold hover:underline whitespace-nowrap"
+                                                    >
+                                                        Выбрать из прайса
+                                                    </button>
+                                                </div>
                                             )}
                                         </div>
                                     </div>
@@ -1271,6 +1519,18 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                 />
             )}
 
+            {/* Add Additional Services Modal */}
+            {client && (
+                <AddServiceModal
+                    isOpen={isAddServiceModalOpen}
+                    onClose={() => setIsAddServiceModalOpen(false)}
+                    client={client}
+                    existingServices={clientServices}
+                    tireGroups={groups}
+                    onServicesAdded={handleServicesAdded}
+                />
+            )}
+
             {/* 4. MODERN ACTION SHEET MODAL ("••• Ещё действия") */}
             {isMoreMenuOpen && client && (
                 <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
@@ -1329,6 +1589,23 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>К оплате (Долг):</b> ${
                                         <div className="flex-1 min-w-0">
                                             <div className="text-xs font-bold text-gray-900 dark:text-white">Смена сезона / Выдача шин</div>
                                             <div className="text-[11px] text-gray-500 truncate">Сменить сезон, продлить хранение или выдать комплект</div>
+                                        </div>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setIsMoreMenuOpen(false);
+                                            setIsAddServiceModalOpen(true);
+                                        }}
+                                        className="w-full flex items-center gap-3 p-2.5 rounded-xl hover:bg-gray-50 dark:hover:bg-gray-800/70 text-left transition-colors group"
+                                    >
+                                        <div className="w-9 h-9 rounded-xl bg-primary-50 dark:bg-primary-950/60 text-primary-600 dark:text-primary-400 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform font-bold">
+                                            +
+                                        </div>
+                                        <div className="flex-1 min-w-0">
+                                            <div className="text-xs font-bold text-gray-900 dark:text-white">Добавить доп. услугу (прайс otelshin.ru)</div>
+                                            <div className="text-[11px] text-gray-500 truncate">Мойка + чернение, пакеты, доставка в шиномонтаж, забор</div>
                                         </div>
                                     </button>
 

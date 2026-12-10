@@ -76,6 +76,31 @@ export interface Client {
   [key:string]: any;
 }
 
+export type ServiceCategory = 'detailing' | 'logistics';
+export type WashDiameterTier = 'R13-R16' | 'R17-R19' | 'R20+';
+export type AdditionalServiceId =
+  | 'wash_complex'
+  | 'bags'
+  | 'pickup'
+  | 'tread_photo'
+  | 'partner_booking'
+  | 'delivery_tire_shop';
+
+export interface OrderServiceItem {
+  id: string;
+  serviceId: AdditionalServiceId;
+  title: string;
+  category: ServiceCategory;
+  tier?: WashDiameterTier;
+  price: number;
+  defaultPrice: number;
+  isFree: boolean;
+  isPaid?: boolean;
+  addedAt?: string;
+  note?: string;
+  isCustomPrice?: boolean;
+}
+
 export interface TireGroup {
   id: string;
   brand: string;

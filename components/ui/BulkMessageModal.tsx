@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { Client, MessageTemplate, checkStorageExpiry, formatDateForDisplay } from '../../types';
 import { api } from '../../services/api';
 import { normalizePhone, extractPhones } from '../../utils/clientGrouping';
+import { extractClientServices, formatServicesPlainText } from '../../utils/additionalServices';
 
 export type MessengerType = 'telegram_bot' | 'whatsapp' | 'telegram_direct' | 'sms';
 
@@ -85,6 +86,7 @@ export const BulkMessageModal: React.FC<BulkMessageModalProps> = ({
       '{{Общая сумма}}': `${cleanTotal.toLocaleString('ru-RU')} ₽`,
       '{{Долг}}': `${cleanDebt.toLocaleString('ru-RU')} ₽`,
       '{{Цена за месяц}}': `${cleanPriceMonth.toLocaleString('ru-RU')} ₽`,
+      '{{Доп. услуги}}': formatServicesPlainText(extractClientServices(client)),
     };
 
     for (const [key, val] of Object.entries(replacements)) {
