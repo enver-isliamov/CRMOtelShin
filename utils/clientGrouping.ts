@@ -309,9 +309,9 @@ export function buildUnifiedClients(
                 ord.isArchived = true;
             }
 
-            // Ключ заказа для исключения дубликатов одного и того же договора
-            const orderKey = ord.contract && ord.contract !== '0000 00 00' 
-                ? `c_${ord.contract}` 
+            // Ключ заказа: учитываем договор + даты и сезон, чтобы продление того же договора оставалось в истории
+            const orderKey = ord.contract && ord.contract !== '0000 00 00'
+                ? `c_${ord.contract}|${ord.startDate || ''}|${ord.expiryDate || ''}|${ord.season || ''}`
                 : (ord.id ? `id_${ord.id}` : `dt_${ord.startDate}_${ord.brandModel}`);
 
             if (!ordersMap.has(orderKey)) {

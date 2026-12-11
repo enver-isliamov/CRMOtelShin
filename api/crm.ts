@@ -1089,26 +1089,32 @@ export default async function handler(req: any, res: any) {
         const normText = (v: any) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
 
         // Build deterministic duplicate key:
-        // 1. If contract is non-empty -> group by normalized contract
-        // 2. Otherwise -> group by name + normalized phone + start_date + tire_brand + tire_size
+        // 1. If contract is non-empty -> group by normalized contract + start_date + expiry_date + season
+        //    (so seasonal renewals / contract extensions with different dates or seasons are NOT treated as duplicates)
+        // 2. Otherwise -> group by name + normalized phone + start_date + expiry_date + tire_brand + tire_size
         const groupMap = new Map<string, { reason: string; rows: any[] }>();
         for (const row of allRes.rows) {
           const d = row.data && typeof row.data === 'object' ? row.data : {};
           const contract = normText(row.contract || d['Договор']);
           const name = normText(row.name || d['Имя клиента']);
           const phone = normalizePhone(row.phone || d['Телефон']);
+          const start = normText(d['Начало']);
+          const end = normText(d['Окончание']);
+          const season = normText(d['Сезон']);
 
           let key = '';
           let reason = '';
           if (contract) {
-            key = `contract::${contract}`;
-            reason = `Одинаковый договор «${row.contract || d['Договор']}»`;
+            key = `contract::${contract}|${start}|${end}|${season}`;
+            const periodLabel = d['Начало'] || d['Окончание']
+              ? ` (${d['Начало'] || '—'} → ${d['Окончание'] || '—'})`
+              : '';
+            reason = `Совпадают договор «${row.contract || d['Договор']}» и период${periodLabel}`;
           } else if (name || phone) {
-            const start = normText(d['Начало']);
             const brand = normText(d['Бренд_Модель']);
             const size = normText(d['Размер шин']);
-            key = `order::${name}|${phone}|${start}|${brand}|${size}`;
-            reason = `Одинаковые ФИО + телефон + заказ (без договора)`;
+            key = `order::${name}|${phone}|${start}|${end}|${brand}|${size}`;
+            reason = `Одинаковые ФИО + телефон + период + шины (без договора)`;
           } else {
             continue;
           }

@@ -176,24 +176,36 @@ export const OrderHistory: React.FC<{ client: Client }> = ({ client }) => {
         // Собираем все заказы клиента
         const existingOrders = client.orders || [];
         const mergedOrdersMap = new Map<string, StorageOrder>();
+        const makeOrderTimelineKey = (contract?: string, start?: string, expiry?: string, season?: string, id?: string) => {
+            const c = String(contract || '').trim();
+            if (c && c !== '0000 00 00') {
+                return `c_${c}|${start || ''}|${expiry || ''}|${season || ''}`;
+            }
+            return `id_${id || ''}`;
+        };
 
         // 1. Добавляем заказы из клиентского объекта
         for (const ord of existingOrders) {
-            mergedOrdersMap.set(ord.contract || ord.id, ord);
+            const key = makeOrderTimelineKey(ord.contract, ord.startDate, ord.expiryDate, ord.season, ord.id);
+            mergedOrdersMap.set(key, ord);
         }
 
         // 2. Добавляем заказы из архивного запроса API
         for (const row of archivedRows) {
             const contract = row['Договор'] || row.id;
-            if (!mergedOrdersMap.has(contract)) {
-                mergedOrdersMap.set(contract, {
+            const start = row['Начало'] || row['Дата добавления'] || '';
+            const expiry = row['Окончание'] || '';
+            const season = row['Сезон'] || 'Лето';
+            const key = makeOrderTimelineKey(contract, start, expiry, season, row.id);
+            if (!mergedOrdersMap.has(key)) {
+                mergedOrdersMap.set(key, {
                     id: row.id,
                     contract: row['Договор'] || row.id,
                     qrCode: row['Заказ - QR'] || '',
-                    startDate: row['Начало'] || row['Дата добавления'] || '',
+                    startDate: start,
                     durationMonths: Number(row['Срок'] || 0),
                     reminderDate: row['Напомнить'] || '',
-                    expiryDate: row['Окончание'] || '',
+                    expiryDate: expiry,
                     warehouse: row['Склад хранения'] || 'У Клиента',
                     cell: row['Ячейка'] || '',
                     pricePerMonth: Number(row['Цена за месяц'] || 0),
@@ -205,7 +217,7 @@ export const OrderHistory: React.FC<{ client: Client }> = ({ client }) => {
                     brandModel: row['Бренд_Модель'] || '',
                     tireSize: row['Размер шин'] || '',
                     dotCode: row['DOT-код'] || '',
-                    season: row['Сезон'] || 'Лето',
+                    season,
                     tireCount: Number(row['Кол-во шин'] || 4),
                     hasRims: row['Наличие дисков'] || 'Нет',
                     metadata: row.metadata || ''
@@ -214,8 +226,15 @@ export const OrderHistory: React.FC<{ client: Client }> = ({ client }) => {
         }
 
         // Если текущий заказ клиента еще не в списке, добавляем его как активный
-        if (client['Договор'] && !mergedOrdersMap.has(client['Договор'])) {
-            mergedOrdersMap.set(client['Договор'], {
+        const currentOrderKey = makeOrderTimelineKey(
+            client['Договор'],
+            client['Начало'],
+            client['Окончание'],
+            client['Сезон'] || 'Лето',
+            client.id
+        );
+        if (client['Договор'] && !mergedOrdersMap.has(currentOrderKey)) {
+            mergedOrdersMap.set(currentOrderKey, {
                 id: client.id,
                 contract: client['Договор'],
                 qrCode: client['Заказ - QR'] || '',

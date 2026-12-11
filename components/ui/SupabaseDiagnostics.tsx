@@ -483,14 +483,20 @@ export const SupabaseDiagnostics: React.FC<{
       const contract = normText(row['Договор']);
       const name = normText(row['Имя клиента']);
       const phone = normPhone(row['Телефон']);
+      const start = normText(row['Начало']);
+      const end = normText(row['Окончание']);
+      const season = normText(row['Сезон']);
       let key = '';
       let reason = '';
       if (contract) {
-        key = `contract::${contract}`;
-        reason = `Одинаковый договор «${row['Договор']}»`;
+        key = `contract::${contract}|${start}|${end}|${season}`;
+        const periodLabel = row['Начало'] || row['Окончание']
+          ? ` (${row['Начало'] || '—'} → ${row['Окончание'] || '—'})`
+          : '';
+        reason = `Совпадают договор «${row['Договор']}» и период${periodLabel}`;
       } else if (name || phone) {
-        key = `order::${name}|${phone}|${normText(row['Начало'])}|${normText(row['Бренд_Модель'])}|${normText(row['Размер шин'])}`;
-        reason = 'Одинаковые ФИО + телефон + заказ (без договора)';
+        key = `order::${name}|${phone}|${start}|${end}|${normText(row['Бренд_Модель'])}|${normText(row['Размер шин'])}`;
+        reason = 'Одинаковые ФИО + телефон + период + шины (без договора)';
       } else {
         continue;
       }
