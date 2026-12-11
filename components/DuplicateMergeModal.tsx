@@ -28,6 +28,7 @@ const COMPARE_FIELDS: CompareFieldDef[] = [
   { key: 'Имя клиента', label: 'Имя клиента' },
   { key: 'Телефон', label: 'Телефон' },
   { key: 'Chat ID', label: 'Telegram Chat ID' },
+  { key: 'Telegram Username', label: 'Telegram @username' },
   { key: 'Номер Авто', label: 'Номер авто' },
   { key: 'Адрес клиента', label: 'Адрес' },
   { key: 'Договор', label: 'Договор' },

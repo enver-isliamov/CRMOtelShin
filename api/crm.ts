@@ -425,6 +425,99 @@ export default async function handler(req: any, res: any) {
     }
   }
 
+  if (action === 'resolve_telegram_username') {
+    const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+    if (!botToken) {
+      return res.status(200).json({
+        status: 'error',
+        code: 'NO_BOT_TOKEN',
+        message: 'TELEGRAM_BOT_TOKEN не задан на сервере.',
+      });
+    }
+
+    const rawChatId = String(payload.chatId || '').trim();
+    const clientId = String(payload.clientId || '').trim();
+    if (!rawChatId || !/^-?\d+$/.test(rawChatId)) {
+      return res.status(200).json({
+        status: 'error',
+        message: 'Укажите числовой Telegram Chat ID для получения @username.',
+      });
+    }
+
+    try {
+      const tgResp = await fetch(
+        `https://api.telegram.org/bot${botToken}/getChat?chat_id=${encodeURIComponent(rawChatId)}`
+      );
+      const tgData = await tgResp.json().catch(() => null);
+      if (!tgResp.ok || !tgData?.ok) {
+        return res.status(200).json({
+          status: 'error',
+          code: 'TELEGRAM_CHAT_NOT_FOUND',
+          message:
+            tgData?.description ||
+            'Бот не смог получить данные этого Chat ID (пользователь должен хотя бы раз написать боту).',
+        });
+      }
+
+      const chatResult = tgData.result || {};
+      const candidate = String(
+        chatResult.username ||
+          (Array.isArray(chatResult.active_usernames) ? chatResult.active_usernames[0] : '') ||
+          ''
+      )
+        .trim()
+        .replace(/^@+/, '');
+
+      const cleanUsername = /^[a-zA-Z0-9_]{3,64}$/.test(candidate) ? candidate : '';
+      const formattedUsername = cleanUsername ? `@${cleanUsername}` : '';
+      let persisted = false;
+
+      if (formattedUsername) {
+        try {
+          const optionalPool = getDbPool();
+          if (clientId) {
+            await optionalPool.query(
+              `UPDATE clients
+               SET data = jsonb_set(COALESCE(data, '{}'::jsonb), '{"Telegram Username"}', to_jsonb($1::text), true),
+                   updated_at = NOW()
+               WHERE id = $2 OR data->>'Chat ID' = $3`,
+              [formattedUsername, clientId, rawChatId]
+            );
+          } else {
+            await optionalPool.query(
+              `UPDATE clients
+               SET data = jsonb_set(COALESCE(data, '{}'::jsonb), '{"Telegram Username"}', to_jsonb($1::text), true),
+                   updated_at = NOW()
+               WHERE data->>'Chat ID' = $2`,
+              [formattedUsername, rawChatId]
+            );
+          }
+          persisted = true;
+        } catch (dbErr) {
+          console.warn('[resolve_telegram_username] DB persist skipped:', (dbErr as any)?.message || dbErr);
+        }
+      }
+
+      return res.status(200).json({
+        status: 'success',
+        found: Boolean(cleanUsername),
+        username: formattedUsername,
+        cleanUsername,
+        firstName: String(chatResult.first_name || ''),
+        lastName: String(chatResult.last_name || ''),
+        persisted,
+        message: cleanUsername
+          ? `Найден Telegram username: ${formattedUsername}`
+          : 'У этого пользователя в Telegram не задан публичный @username.',
+      });
+    } catch (err: any) {
+      return res.status(200).json({
+        status: 'error',
+        message: `Ошибка запроса к Telegram API: ${err?.message || err}`,
+      });
+    }
+  }
+
   if (action === 'system_self_test') {
     const pgKeyCandidates = [
       'POSTGRES_URL',

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ChatMessage, Client } from '../types';
 import { api } from '../services/api';
-import { getTelegramExternalUrl } from '../utils/debtBilling';
+import { getClientTelegramUsername, getTelegramExternalUrl } from '../utils/debtBilling';
 import { ArrowLeftIcon, ArrowTopRightOnSquareIcon, SearchIcon } from './icons/Icons';
 import { authFetch } from '../services/firebaseAuth';
 
@@ -21,6 +21,7 @@ interface ChatSession {
 }
 
 const LOCAL_CHAT_STORAGE_PREFIX = 'crm_chat_messages_v1_';
+const attemptedChatUsernameLookups = new Set<string>();
 
 function loadLocalMessages(chatKey: string): ChatMessage[] {
     try {
@@ -69,6 +70,8 @@ export function Chat({ clients }: ChatProps) {
     const [isLoading, setIsLoading] = useState(false);
     const [isSending, setIsSending] = useState(false);
     const [sendFeedback, setSendFeedback] = useState<string | null>(null);
+    const [resolvedUsernames, setResolvedUsernames] = useState<Record<string, string>>({});
+    const [isResolvingUsername, setIsResolvingUsername] = useState(false);
     const messagesEndRef = useRef<HTMLDivElement>(null);
 
     // Fetch backend chat sessions
@@ -216,14 +219,86 @@ export function Chat({ clients }: ChatProps) {
         );
     }, [selectedChatId, activeSession, clients]);
 
+    const rawActiveChatId = String(
+        activeClient?.['Chat ID'] || (activeSession?.hasTelegramId ? selectedChatId : '') || ''
+    ).trim();
+    const numericActiveChatId =
+        rawActiveChatId && rawActiveChatId !== '0' && /^\d+$/.test(rawActiveChatId)
+            ? rawActiveChatId
+            : '';
+
+    const effectiveActiveClient = useMemo<Partial<Client> | null>(() => {
+        const resolved = numericActiveChatId ? resolvedUsernames[numericActiveChatId] : '';
+        if (!activeClient) {
+            if (!numericActiveChatId) return null;
+            return {
+                'Chat ID': numericActiveChatId,
+                ...(resolved ? { 'Telegram Username': resolved } : {}),
+            };
+        }
+        if (resolved && !activeClient['Telegram Username']) {
+            return { ...activeClient, 'Telegram Username': resolved };
+        }
+        return activeClient;
+    }, [activeClient, numericActiveChatId, resolvedUsernames]);
+
+    const activeTelegramUsername = useMemo(
+        () => getClientTelegramUsername(effectiveActiveClient),
+        [effectiveActiveClient]
+    );
+
     const telegramExternalUrl = useMemo(
-        () => getTelegramExternalUrl(activeClient),
-        [activeClient]
+        () => getTelegramExternalUrl(effectiveActiveClient),
+        [effectiveActiveClient]
     );
 
     const hasBoundTelegramId = Boolean(
         activeClient ? String(activeClient['Chat ID'] || '').trim() : activeSession?.hasTelegramId
     );
+
+    // Auto-resolve @username from numeric Chat ID when opening a chat
+    useEffect(() => {
+        if (!numericActiveChatId || activeTelegramUsername) return;
+        if (attemptedChatUsernameLookups.has(numericActiveChatId)) return;
+        attemptedChatUsernameLookups.add(numericActiveChatId);
+
+        let cancelled = false;
+        api.resolveTelegramUsername(numericActiveChatId, activeClient?.id)
+            .then(res => {
+                if (!cancelled && res.found && res.username) {
+                    setResolvedUsernames(prev => ({
+                        ...prev,
+                        [numericActiveChatId]: res.username!,
+                    }));
+                }
+            })
+            .catch(() => {});
+
+        return () => {
+            cancelled = true;
+        };
+    }, [numericActiveChatId, activeTelegramUsername, activeClient?.id]);
+
+    const handleResolveChatUsername = async () => {
+        if (!numericActiveChatId || isResolvingUsername) return;
+        setIsResolvingUsername(true);
+        try {
+            const res = await api.resolveTelegramUsername(numericActiveChatId, activeClient?.id);
+            if (res.found && res.username) {
+                setResolvedUsernames(prev => ({
+                    ...prev,
+                    [numericActiveChatId]: res.username!,
+                }));
+                setSendFeedback(`Найден ${res.username} и сохранён в карточку клиента.`);
+            } else {
+                setSendFeedback(res.message || 'У клиента в Telegram не указан @username.');
+            }
+        } catch (err: any) {
+            setSendFeedback(err?.message || 'Не удалось получить @username из Telegram.');
+        } finally {
+            setIsResolvingUsername(false);
+        }
+    };
 
     // Fetch messages for selected chat
     useEffect(() => {
@@ -449,6 +524,20 @@ export function Chat({ clients }: ChatProps) {
                                         {activeClient?.['Имя клиента'] || activeSession?.client_name || 'Чат'}
                                     </h3>
                                     <div className="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400 truncate">
+                                        {activeTelegramUsername && (
+                                            <>
+                                                <a
+                                                    href={`https://t.me/${activeTelegramUsername}`}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    className="font-mono font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+                                                    title={`Открыть @${activeTelegramUsername} в Telegram`}
+                                                >
+                                                    @{activeTelegramUsername}
+                                                </a>
+                                                <span>·</span>
+                                            </>
+                                        )}
                                         {hasBoundTelegramId ? (
                                             <span className="font-mono">
                                                 ID: {activeClient?.['Chat ID'] || selectedChatId}
@@ -457,6 +546,17 @@ export function Chat({ clients }: ChatProps) {
                                             <span className="text-amber-600 dark:text-amber-400">
                                                 Chat ID не привязан
                                             </span>
+                                        )}
+                                        {numericActiveChatId && !activeTelegramUsername && (
+                                            <button
+                                                type="button"
+                                                onClick={handleResolveChatUsername}
+                                                disabled={isResolvingUsername}
+                                                className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors disabled:opacity-50"
+                                                title="Получить @username из Telegram по Chat ID"
+                                            >
+                                                {isResolvingUsername ? '...' : 'Узнать @'}
+                                            </button>
                                         )}
                                         {activeClient?.['Номер Авто'] && (
                                             <>
@@ -494,12 +594,14 @@ export function Chat({ clients }: ChatProps) {
                                         rel={telegramExternalUrl.startsWith('tg://') ? undefined : 'noopener noreferrer'}
                                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
                                         title={
-                                            telegramExternalUrl.startsWith('tg://')
-                                                ? `Открыть в Telegram по Chat ID (${activeClient?.['Chat ID']})`
+                                            activeTelegramUsername
+                                                ? `Открыть @${activeTelegramUsername} в Telegram`
+                                                : telegramExternalUrl.startsWith('tg://')
+                                                ? `Открыть в Telegram по Chat ID (${numericActiveChatId || activeClient?.['Chat ID']})`
                                                 : 'Открыть чат напрямую в Telegram'
                                         }
                                     >
-                                        <span>Telegram</span>
+                                        <span>{activeTelegramUsername ? `@${activeTelegramUsername}` : 'Telegram'}</span>
                                         <ArrowTopRightOnSquareIcon className="w-3.5 h-3.5" />
                                     </a>
                                 )}

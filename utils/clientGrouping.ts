@@ -357,6 +357,7 @@ export function buildUnifiedClients(
         const bestPhoneItem = group.find(g => g.phones.length > 0) || group[0];
         const bestCarItem = group.find(g => g.car.length > 0) || group[0];
         const bestChatIdItem = group.find(g => g.chatId && g.chatId !== '0');
+        const bestTgUsernameItem = group.find(g => String(g.client['Telegram Username'] || '').trim());
 
         const currentData = activeOrder || latestOrder;
 
@@ -377,6 +378,9 @@ export function buildUnifiedClients(
             'Телефон': bestPhoneItem.client['Телефон'] || currentData?.phone || '',
             'Номер Авто': bestCarItem.client['Номер Авто'] || currentData?.carNumber || '',
             'Chat ID': bestChatIdItem ? bestChatIdItem.client['Chat ID'] : (activeItem.client['Chat ID'] || ''),
+            'Telegram Username': bestTgUsernameItem
+                ? String(bestTgUsernameItem.client['Telegram Username'] || '').trim()
+                : String(activeItem.client['Telegram Username'] || '').trim(),
             'Адрес клиента': group.find(g => g.client['Адрес клиента'])?.client['Адрес клиента'] || '',
             'Договор': currentData ? currentData.contract : activeItem.client['Договор'],
             'Бренд_Модель': currentData ? currentData.brandModel : activeItem.client['Бренд_Модель'],

@@ -26,6 +26,7 @@ import {
     buildClientWithDebtState,
     computeClientDebtBreakdown,
     formatOverduePeriod,
+    getClientTelegramUsername,
     getTelegramExternalUrl,
 } from '../utils/debtBilling';
 
@@ -52,6 +53,9 @@ import {
     EllipsisHorizontalIcon,
     XMarkIcon
 } from './icons/Icons';
+
+// Avoid repeating automatic Telegram getChat lookups for the same Chat ID in one session
+const attemptedTgUsernameLookups = new Set<string>();
 
 // Helper to extract JSON tire groups
 const getTireGroups = (client: Client): TireGroup[] => {
@@ -312,6 +316,7 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
     const [confirmRemoveServiceId, setConfirmRemoveServiceId] = useState<string | null>(null);
     const [selectedLightboxUrl, setSelectedLightboxUrl] = useState<string | null>(null);
     const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
+    const [isResolvingTgUsername, setIsResolvingTgUsername] = useState(false);
     const syncedOverdueRef = useRef<Set<string>>(new Set());
 
     const debtBreakdown = useMemo(() => computeClientDebtBreakdown(client), [client]);
@@ -359,6 +364,70 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
         setClient(updatedClient);
         refreshData();
         showToast(message, 'success');
+    };
+
+    // Auto-resolve Telegram @username from numeric Chat ID when missing on client card
+    useEffect(() => {
+        if (!client) return;
+        const chatId = String(client['Chat ID'] || '').trim();
+        if (!chatId || chatId === '0' || !/^\d+$/.test(chatId)) return;
+        if (getClientTelegramUsername(client)) return;
+        if (attemptedTgUsernameLookups.has(chatId)) return;
+
+        attemptedTgUsernameLookups.add(chatId);
+        let cancelled = false;
+
+        api.resolveTelegramUsername(chatId, client.id)
+            .then(async res => {
+                if (cancelled || !res.found || !res.username) return;
+                const updatedClient: Client = { ...client, 'Telegram Username': res.username };
+                if (!res.persisted) {
+                    try {
+                        await api.updateClient(updatedClient);
+                    } catch {
+                        // Non-fatal in read-only or offline mode
+                    }
+                }
+                if (!cancelled) {
+                    setClient(prev => (prev ? { ...prev, 'Telegram Username': res.username! } : prev));
+                    refreshData();
+                }
+            })
+            .catch(() => {
+                // Silent background lookup failure
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [client?.id, client?.['Chat ID'], client?.['Telegram Username'], refreshData]);
+
+    const handleResolveTelegramUsername = async () => {
+        if (!client || isResolvingTgUsername) return;
+        const chatId = String(client['Chat ID'] || '').trim();
+        if (!chatId || chatId === '0' || !/^\d+$/.test(chatId)) {
+            showToast('У клиента не указан числовой Chat ID Telegram', 'error');
+            return;
+        }
+        setIsResolvingTgUsername(true);
+        try {
+            const res = await api.resolveTelegramUsername(chatId, client.id);
+            if (res.found && res.username) {
+                const updatedClient: Client = { ...client, 'Telegram Username': res.username };
+                if (!res.persisted) {
+                    await api.updateClient(updatedClient).catch(() => {});
+                }
+                setClient(prev => (prev ? { ...prev, 'Telegram Username': res.username! } : prev));
+                refreshData();
+                showToast(`Найден ${res.username} и сохранён в карточку`, 'success');
+            } else {
+                showToast(res.message || 'У клиента в Telegram не задан публичный @username', 'error');
+            }
+        } catch (err: any) {
+            showToast(err?.message || 'Не удалось получить @username из Telegram', 'error');
+        } finally {
+            setIsResolvingTgUsername(false);
+        }
     };
 
     const handleOpenTelegramChat = () => {
@@ -733,6 +802,12 @@ ${bd.totalDebt > 0 ? `❗️ <b>К оплате (Долг):</b> ${escapeHtmlText
     const effectiveDebt = debtBreakdown.totalDebt;
     const effectiveTotalSum = debtBreakdown.effectiveTotalSum;
     const hasDebt = effectiveDebt > 0;
+    const telegramUsername = getClientTelegramUsername(client);
+    const hasNumericChatId = Boolean(
+        client['Chat ID'] &&
+        /^\d+$/.test(String(client['Chat ID']).trim()) &&
+        String(client['Chat ID']).trim() !== '0'
+    );
     const telegramExternalUrl = getTelegramExternalUrl(client);
 
     return (
@@ -1396,21 +1471,47 @@ ${bd.totalDebt > 0 ? `❗️ <b>К оплате (Долг):</b> ${escapeHtmlText
                                                 )}
                                             </div>
 
-                                            {/* Telegram — clickable to open conversation */}
+                                            {/* Telegram — clickable to open conversation or @username */}
                                             <div className="flex items-center justify-between gap-2 p-1.5 px-2.5 rounded-lg bg-gray-50/60 dark:bg-gray-900/30 min-h-[34px]">
-                                                <span className="text-gray-400 text-[11px]">Telegram:</span>
-                                                <div className="flex items-center gap-1.5 min-w-0">
+                                                <span className="text-gray-400 text-[11px] shrink-0">Telegram:</span>
+                                                <div className="flex items-center gap-1.5 min-w-0 flex-wrap justify-end">
+                                                    {telegramUsername && (
+                                                        <a
+                                                            href={`https://t.me/${telegramUsername}`}
+                                                            target="_blank"
+                                                            rel="noopener noreferrer"
+                                                            className="inline-flex items-center gap-0.5 font-mono font-bold text-xs text-sky-600 dark:text-sky-400 hover:underline truncate max-w-[140px]"
+                                                            title={`Открыть @${telegramUsername} в Telegram (работает без переписки)`}
+                                                        >
+                                                            @{telegramUsername}
+                                                        </a>
+                                                    )}
                                                     <button
                                                         type="button"
                                                         onClick={handleOpenTelegramChat}
-                                                        className="inline-flex items-center gap-1.5 font-mono font-bold text-xs text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 hover:underline transition-colors truncate"
-                                                        title={client['Chat ID'] ? `Открыть переписку с клиентом (ID: ${client['Chat ID']})` : 'Открыть переписку с клиентом в чате'}
+                                                        className="inline-flex items-center gap-1 font-mono font-bold text-xs text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 hover:underline transition-colors truncate"
+                                                        title={client['Chat ID'] ? `Открыть переписку с клиентом в CRM (ID: ${client['Chat ID']})` : 'Открыть переписку с клиентом в чате'}
                                                     >
                                                         <MessageIcon className="w-3.5 h-3.5 shrink-0" />
                                                         <span className="truncate">
                                                             {client['Chat ID'] ? client['Chat ID'] : 'Открыть чат'}
                                                         </span>
                                                     </button>
+                                                    {hasNumericChatId && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={handleResolveTelegramUsername}
+                                                            disabled={isResolvingTgUsername}
+                                                            className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200/80 dark:border-sky-800/80 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors disabled:opacity-50 shrink-0"
+                                                            title={
+                                                                telegramUsername
+                                                                    ? 'Обновить @username из Telegram по Chat ID'
+                                                                    : 'Получить @username клиента из Telegram по Chat ID'
+                                                            }
+                                                        >
+                                                            {isResolvingTgUsername ? '...' : telegramUsername ? '↻' : 'Узнать @'}
+                                                        </button>
+                                                    )}
                                                     {telegramExternalUrl && (
                                                         <a
                                                             href={telegramExternalUrl}
@@ -1418,7 +1519,9 @@ ${bd.totalDebt > 0 ? `❗️ <b>К оплате (Долг):</b> ${escapeHtmlText
                                                             rel={telegramExternalUrl.startsWith('tg://') ? undefined : 'noopener noreferrer'}
                                                             className="p-0.5 rounded text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0"
                                                             title={
-                                                                telegramExternalUrl.startsWith('tg://')
+                                                                telegramUsername
+                                                                    ? `Открыть @${telegramUsername} напрямую в Telegram`
+                                                                    : telegramExternalUrl.startsWith('tg://')
                                                                     ? `Открыть напрямую в Telegram по Chat ID (${client['Chat ID']})`
                                                                     : 'Открыть напрямую в приложении Telegram'
                                                             }

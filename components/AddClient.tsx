@@ -23,6 +23,7 @@ import {
 
 import { UserIcon, TireIcon, CreditCardIcon, ArrowLeftIcon, CheckIcon, PhoneIcon, MapPinIcon, ChatIcon, BanknotesIcon, WarehouseIcon, CalendarDaysIcon, CurrencyRubleIcon } from './icons/Icons';
 import { RussianCarPlateBadge } from './ui/CarPlateBadge';
+import { normalizeTelegramUsername } from '../utils/debtBilling';
 
 const SpinnerIcon: React.FC<{className?: string}> = ({ className="h-6 w-6" }) => <svg className={`animate-spin ${className}`} xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>;
 
@@ -344,6 +345,7 @@ const getInitialState = (mode: 'create' | 'edit' | 'reorder', sourceClient?: Cli
             'Телефон': phone,
             'Адрес клиента': sourceClient['Адрес клиента'],
             'Chat ID': sourceClient['Chat ID'],
+            'Telegram Username': sourceClient['Telegram Username'] || '',
             'Номер Авто': sourceClient['Номер Авто'],
             'Источник трафика': sourceClient['Источник трафика'],
             'Склад хранения': sourceClient['Склад хранения'] || defaultOrderState['Склад хранения'],
@@ -354,7 +356,7 @@ const getInitialState = (mode: 'create' | 'edit' | 'reorder', sourceClient?: Cli
     
     return {
         ...defaultOrderState,
-        'Имя клиента': '', 'Телефон': '', 'Адрес клиента': '', 'Chat ID': '', 'Номер Авто': '',
+        'Имя клиента': '', 'Телефон': '', 'Адрес клиента': '', 'Chat ID': '', 'Telegram Username': '', 'Номер Авто': '',
     };
 };
 
@@ -566,6 +568,7 @@ export const AddClient: React.FC<{
     
     // Keep local toast for VALIDATION errors that prevent the process from starting
     const [validationToast, setValidationToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+    const [isResolvingTgUsername, setIsResolvingTgUsername] = useState(false);
     
     // Handlers
     const handleChange = useCallback((updates: Partial<Client>) => {
@@ -603,6 +606,34 @@ export const AddClient: React.FC<{
     const handleCarNumberChange = (value: string) => {
         const formattedValue = value.toUpperCase().replace(/[^А-ЯA-Z0-9]/g, '');
         handleChange({ 'Номер Авто': formattedValue });
+    };
+
+    const handleResolveUsernameFromChatId = async () => {
+        const chatId = String(formData['Chat ID'] || '').trim();
+        if (!chatId || chatId === '0' || !/^\d+$/.test(chatId)) {
+            setValidationToast({ message: 'Введите числовой Telegram Chat ID для поиска @username', type: 'error' });
+            return;
+        }
+        setIsResolvingTgUsername(true);
+        try {
+            const res = await api.resolveTelegramUsername(chatId, sourceClient?.id);
+            if (res.found && res.username) {
+                handleChange({ 'Telegram Username': res.username });
+                setValidationToast({ message: `Найден ${res.username}`, type: 'success' });
+            } else {
+                setValidationToast({
+                    message: res.message || 'У пользователя в Telegram не указан @username',
+                    type: 'error',
+                });
+            }
+        } catch (err: any) {
+            setValidationToast({
+                message: err?.message || 'Не удалось получить @username из Telegram',
+                type: 'error',
+            });
+        } finally {
+            setIsResolvingTgUsername(false);
+        }
     };
 
     const handleCancel = () => {
@@ -733,6 +764,9 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>Долг:</b> ${formatCurrency(cli
         if (!dataForSubmission['DOT-код']) {
              dataForSubmission['DOT-код'] = tireGroups.map(g => g.dot).filter(Boolean).join(' / ');
         }
+
+        const cleanTgUsername = normalizeTelegramUsername(dataForSubmission['Telegram Username']);
+        dataForSubmission['Telegram Username'] = cleanTgUsername ? `@${cleanTgUsername}` : '';
         
         // 3. Initiate Background Process
         showToast('Сохранение запущено в фоне...', 'success');
@@ -952,7 +986,7 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>Долг:</b> ${formatCurrency(cli
                             </div>
 
                             {/* SECTION 2: АВТОМОБИЛЬ И TELEGRAM */}
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pt-1">
                                 
                                 {/* 3. ГОСНОМЕР АВТО С REAL-TIME ПРЕВЬЮ НОМЕРА */}
                                 <div>
@@ -988,23 +1022,61 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>Долг:</b> ${formatCurrency(cli
                                             <ChatIcon className="w-3.5 h-3.5 text-blue-500" />
                                             <span>Telegram Chat ID</span>
                                         </span>
-                                        <span className="text-[10px] text-blue-600 dark:text-blue-400 font-medium">для чеков и бота</span>
+                                        <span className="text-[10px] text-blue-600 dark:text-blue-400 font-medium">для бота и чеков</span>
                                     </label>
                                     <div className="relative">
                                         <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-blue-500">
-                                            <span className="font-bold text-xs">@</span>
+                                            <span className="font-bold text-xs">#</span>
                                         </div>
                                         <input
                                             type="text"
                                             name="Chat ID"
                                             value={formData['Chat ID']}
                                             onChange={handleInputChange}
-                                            placeholder="123456789 или username"
+                                            placeholder="123456789"
                                             className="block w-full rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-900/40 text-gray-900 dark:text-white py-2.5 pl-8 pr-3.5 text-sm font-mono placeholder:text-gray-400 focus:bg-white dark:focus:bg-gray-800 focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 transition-all font-medium"
                                         />
                                     </div>
                                     <span className="text-[10px] text-gray-400 mt-1 block">
-                                        ID для автоматической отправки уведомлений и чека в Telegram
+                                        ID для отправки уведомлений и чеков через бота
+                                    </span>
+                                </div>
+
+                                {/* 4B. TELEGRAM @USERNAME */}
+                                <div>
+                                    <div className="flex items-center justify-between mb-1.5 min-h-[22px] gap-1">
+                                        <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-gray-300 flex items-center gap-1">
+                                            <span>Telegram @username</span>
+                                        </label>
+                                        {/^\d+$/.test(String(formData['Chat ID'] || '').trim()) && String(formData['Chat ID'] || '').trim() !== '0' && (
+                                            <button
+                                                type="button"
+                                                onClick={handleResolveUsernameFromChatId}
+                                                disabled={isResolvingTgUsername}
+                                                className="text-[10px] font-semibold text-sky-600 dark:text-sky-400 hover:underline disabled:opacity-50"
+                                            >
+                                                {isResolvingTgUsername ? 'Поиск...' : 'Получить по Chat ID'}
+                                            </button>
+                                        )}
+                                    </div>
+                                    <div className="relative">
+                                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-sky-500">
+                                            <span className="font-bold text-xs">@</span>
+                                        </div>
+                                        <input
+                                            type="text"
+                                            name="Telegram Username"
+                                            value={String(formData['Telegram Username'] || '').replace(/^@+/, '')}
+                                            onChange={(e) => {
+                                                const raw = e.target.value.replace(/^@+/, '').trim();
+                                                handleChange({ 'Telegram Username': raw ? `@${raw}` : '' });
+                                            }}
+                                            placeholder="username"
+                                            className="block w-full rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-900/40 text-gray-900 dark:text-white py-2.5 pl-8 pr-3.5 text-sm font-mono placeholder:text-gray-400 focus:bg-white dark:focus:bg-gray-800 focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 transition-all font-medium"
+                                        />
+                                    </div>
+                                    <span className="text-[10px] text-gray-400 mt-1 block">
+                                        Открывает личный чат по t.me/username без переписки
                                     </span>
                                 </div>
 

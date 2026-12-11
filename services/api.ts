@@ -1012,6 +1012,66 @@ export class PostgresCRMProvider implements ICRMProvider {
         }
     }
 
+    async resolveTelegramUsername(
+        chatId: string | number,
+        clientId?: string
+    ): Promise<{
+        success: boolean;
+        found: boolean;
+        username: string;
+        cleanUsername: string;
+        persisted?: boolean;
+        message: string;
+    }> {
+        const cleanId = String(chatId || '').trim();
+        if (!cleanId || !/^-?\d+$/.test(cleanId)) {
+            return {
+                success: false,
+                found: false,
+                username: '',
+                cleanUsername: '',
+                message: 'Укажите числовой Telegram Chat ID.',
+            };
+        }
+        try {
+            const res = await authFetch('/api/crm', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'resolve_telegram_username',
+                    chatId: cleanId,
+                    clientId: clientId || undefined,
+                }),
+            });
+            const data = await res.json().catch(() => null);
+            if (!res.ok || !data || data.status !== 'success') {
+                return {
+                    success: false,
+                    found: false,
+                    username: '',
+                    cleanUsername: '',
+                    message: data?.message || `Ошибка сервера (HTTP ${res.status})`,
+                };
+            }
+            return {
+                success: true,
+                found: Boolean(data.found && data.username),
+                username: String(data.username || ''),
+                cleanUsername: String(data.cleanUsername || ''),
+                persisted: Boolean(data.persisted),
+                message: String(data.message || ''),
+            };
+        } catch (e: any) {
+            return {
+                success: false,
+                found: false,
+                username: '',
+                cleanUsername: '',
+                message: e?.message || 'Не удалось связаться с Telegram API.',
+            };
+        }
+    }
+
     async bulkSendMessage(clientIds: string[], templateName: string): Promise<void> {
         await this.executeQuery('bulksend', { clientIds, templateName });
     }
@@ -1139,6 +1199,8 @@ export const api = {
     saveTemplates: (templates: MessageTemplate[]) => postgresProvider.saveTemplates(templates),
 
     sendMessage: (chatId: string | number, message: string) => postgresProvider.sendMessage(chatId, message),
+    resolveTelegramUsername: (chatId: string | number, clientId?: string) =>
+        postgresProvider.resolveTelegramUsername(chatId, clientId),
     bulkSendMessage: (clientIds: string[], templateName: string) => postgresProvider.bulkSendMessage(clientIds, templateName),
     uploadFile: (file: File, client: Partial<Client>) => postgresProvider.uploadFile(file, client),
     fetchPhotosForContract: (contractNumber?: string, clientId?: string) => postgresProvider.fetchPhotos(contractNumber, clientId),

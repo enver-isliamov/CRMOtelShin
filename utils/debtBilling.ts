@@ -430,22 +430,43 @@ export function formatOverduePeriod(charge: OverdueChargeItem): string {
 }
 
 /**
- * Builds a Telegram deep link for a client, prioritizing Chat ID over phone number:
- *  - @username -> https://t.me/<username>
- *  - numeric Chat ID -> tg://user?id=<chatId>
- *  - fallback (no Chat ID) -> https://t.me/+<phone>
+ * Normalizes a Telegram username (strips leading @ and validates format).
+ */
+export function normalizeTelegramUsername(raw?: string | null): string {
+  const cleaned = String(raw || '').trim().replace(/^@+/, '').trim();
+  if (cleaned && /^[a-zA-Z0-9_]{3,64}$/.test(cleaned) && !/^\d+$/.test(cleaned)) {
+    return cleaned;
+  }
+  return '';
+}
+
+/**
+ * Returns clean Telegram username (without @) if available on the client record.
+ */
+export function getClientTelegramUsername(client?: Partial<Client> | null): string {
+  if (!client) return '';
+  const direct = normalizeTelegramUsername(client['Telegram Username']);
+  if (direct) return direct;
+  const fromChatId = normalizeTelegramUsername(String(client['Chat ID'] || ''));
+  if (fromChatId) return fromChatId;
+  return '';
+}
+
+/**
+ * Builds a Telegram deep link for a client:
+ *  1. @username -> https://t.me/<username> (works even without prior personal chat)
+ *  2. numeric Chat ID -> tg://user?id=<chatId>
+ *  3. fallback (no username / Chat ID) -> https://t.me/+<phone>
  */
 export function getTelegramExternalUrl(client?: Partial<Client> | null): string | null {
   if (!client) return null;
+  const username = getClientTelegramUsername(client);
+  if (username) {
+    return `https://t.me/${username}`;
+  }
   const chatId = String(client['Chat ID'] || '').trim();
-  if (chatId && chatId !== '0') {
-    if (/^\d+$/.test(chatId)) {
-      return `tg://user?id=${chatId}`;
-    }
-    const cleanUser = chatId.replace(/^@/, '').trim();
-    if (cleanUser && /^[a-zA-Z0-9_]{3,64}$/.test(cleanUser)) {
-      return `https://t.me/${cleanUser}`;
-    }
+  if (chatId && chatId !== '0' && /^\d+$/.test(chatId)) {
+    return `tg://user?id=${chatId}`;
   }
   const digits = String(client['Телефон'] || '').replace(/\D/g, '');
   if (digits.length >= 10) {

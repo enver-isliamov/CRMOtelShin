@@ -130,7 +130,14 @@ function crmApiDevPlugin() {
 
             const isNoDbRequiredAction = Boolean(
               parsed &&
-              ['get_bot_status', 'get_webhook_info', 'set_bot_webhook', 'sendMessage', 'system_self_test'].includes(parsed.action)
+              [
+                'get_bot_status',
+                'get_webhook_info',
+                'set_bot_webhook',
+                'sendMessage',
+                'resolve_telegram_username',
+                'system_self_test',
+              ].includes(parsed.action)
             );
 
             if (hasPostgres || isNoDbRequiredAction) {

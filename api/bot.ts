@@ -166,14 +166,31 @@ export default async function handler(req: any, res: any) {
 async function handleMessage(pool: Pool | null, msg: any) {
     const chatId = String(msg.chat.id);
     const text = msg.text?.trim();
+    const rawUsername = String(msg.from?.username || '').trim().replace(/^@+/, '');
+    const tgUsername = /^[a-zA-Z0-9_]{3,64}$/.test(rawUsername) ? `@${rawUsername}` : '';
 
     if (msg.contact) {
-        return handleContactAuth(pool, chatId, msg.contact);
+        return handleContactAuth(pool, chatId, msg.contact, tgUsername);
     }
 
     if (!text) return;
 
     const client = await findClientByChatId(pool, chatId);
+    if (pool && client && tgUsername && String(client['Telegram Username'] || '').trim() !== tgUsername) {
+        try {
+            await pool.query(
+                `UPDATE clients
+                 SET data = jsonb_set(COALESCE(data, '{}'::jsonb), '{"Telegram Username"}', to_jsonb($1::text), true),
+                     updated_at = NOW()
+                 WHERE data->>'Chat ID' = $2`,
+                [tgUsername, chatId]
+            );
+            client['Telegram Username'] = tgUsername;
+        } catch (e: any) {
+            console.warn('[BOT] Username sync skipped:', e?.message || e);
+        }
+    }
+
     await saveMessage(pool, {
         client_id: client?.id || null,
         chat_id: chatId,
@@ -381,7 +398,7 @@ function normalizePhoneDigits(phoneRaw: string): string {
     return digits;
 }
 
-async function handleContactAuth(pool: Pool | null, chatId: string, contact: any) {
+async function handleContactAuth(pool: Pool | null, chatId: string, contact: any, tgUsername = '') {
     let phone = String(contact.phone_number || '');
     if (phone && !phone.startsWith('+')) phone = '+' + phone;
     const tail10 = normalizePhoneDigits(phone);
@@ -412,6 +429,9 @@ async function handleContactAuth(pool: Pool | null, chatId: string, contact: any
             const client = res.rows[0].data;
             const clientId = res.rows[0].id;
             client['Chat ID'] = chatId;
+            if (tgUsername) {
+                client['Telegram Username'] = tgUsername;
+            }
 
             await pool.query(
                 `UPDATE clients SET chat_id = $1, data = $2, updated_at = NOW() WHERE id = $3`,

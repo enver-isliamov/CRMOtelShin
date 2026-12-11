@@ -35,6 +35,7 @@ export interface Client {
   id: string;
   'Дата добавления'?: string;
   'Chat ID': string | number;
+  'Telegram Username'?: string;
   'Имя клиента': string;
   'Телефон': string;
   'Номер Авто': string;
