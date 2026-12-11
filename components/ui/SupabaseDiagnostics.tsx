@@ -743,9 +743,10 @@ export const SupabaseDiagnostics: React.FC<{
   };
 
   const envStatuses: EnvVarStatus[] = useMemo(() => {
-    const viteEnv = typeof import.meta !== 'undefined' ? ((import.meta as any).env || {}) : {};
-    const viteUrl = String(viteEnv.VITE_SUPABASE_URL || '');
-    const viteKey = String(viteEnv.VITE_SUPABASE_ANON_KEY || viteEnv.VITE_SUPABASE_PUBLISHABLE_KEY || '');
+    const viteUrl = String(import.meta.env.VITE_SUPABASE_URL || '');
+    const viteKey = String(
+      import.meta.env.VITE_SUPABASE_ANON_KEY || import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || ''
+    );
 
     return [
       {

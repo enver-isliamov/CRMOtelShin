@@ -23,19 +23,25 @@ const configModules = (
 const fileConfig: Record<string, string> =
   Object.values(configModules)[0]?.default || {};
 
-const envObj: Record<string, any> =
-  typeof import.meta !== 'undefined' && (import.meta as any).env
-    ? (import.meta as any).env
-    : {};
+const firebaseEnv = {
+  apiKey: String(import.meta.env.VITE_FIREBASE_API_KEY || '').trim(),
+  authDomain: String(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim(),
+  projectId: String(import.meta.env.VITE_FIREBASE_PROJECT_ID || '').trim(),
+  storageBucket: String(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '').trim(),
+  messagingSenderId: String(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim(),
+  appId: String(import.meta.env.VITE_FIREBASE_APP_ID || '').trim(),
+  firestoreDatabaseId: String(import.meta.env.VITE_FIREBASE_DATABASE_ID || '').trim(),
+  allowedAdminEmails: String(import.meta.env.VITE_ALLOWED_ADMIN_EMAILS || '').trim(),
+};
 
 const firebaseConfig = {
-  apiKey: String(envObj.VITE_FIREBASE_API_KEY || fileConfig.apiKey || '').trim(),
-  authDomain: String(envObj.VITE_FIREBASE_AUTH_DOMAIN || fileConfig.authDomain || '').trim(),
-  projectId: String(envObj.VITE_FIREBASE_PROJECT_ID || fileConfig.projectId || '').trim(),
-  storageBucket: String(envObj.VITE_FIREBASE_STORAGE_BUCKET || fileConfig.storageBucket || '').trim(),
-  messagingSenderId: String(envObj.VITE_FIREBASE_MESSAGING_SENDER_ID || fileConfig.messagingSenderId || '').trim(),
-  appId: String(envObj.VITE_FIREBASE_APP_ID || fileConfig.appId || '').trim(),
-  firestoreDatabaseId: String(envObj.VITE_FIREBASE_DATABASE_ID || fileConfig.firestoreDatabaseId || '(default)').trim(),
+  apiKey: String(firebaseEnv.apiKey || fileConfig.apiKey || '').trim(),
+  authDomain: String(firebaseEnv.authDomain || fileConfig.authDomain || '').trim(),
+  projectId: String(firebaseEnv.projectId || fileConfig.projectId || '').trim(),
+  storageBucket: String(firebaseEnv.storageBucket || fileConfig.storageBucket || '').trim(),
+  messagingSenderId: String(firebaseEnv.messagingSenderId || fileConfig.messagingSenderId || '').trim(),
+  appId: String(firebaseEnv.appId || fileConfig.appId || '').trim(),
+  firestoreDatabaseId: String(firebaseEnv.firestoreDatabaseId || fileConfig.firestoreDatabaseId || '(default)').trim(),
 };
 
 const hasFirebaseConfig = Boolean(firebaseConfig.apiKey && firebaseConfig.projectId);
@@ -48,10 +54,7 @@ export const db: ReturnType<typeof getFirestore> | null = app
 const DEFAULT_ALLOWED_EMAILS = ['enverphoto@gmail.com'];
 
 export function getAllowedAdminEmails(): string[] {
-  const extraRaw =
-    typeof import.meta !== 'undefined'
-      ? String((import.meta as any).env?.VITE_ALLOWED_ADMIN_EMAILS || '')
-      : '';
+  const extraRaw = firebaseEnv.allowedAdminEmails;
   const extra = extraRaw
     .split(',')
     .map(e => e.trim().toLowerCase())
@@ -242,7 +245,7 @@ export function getFirebaseClientDiagnostics(): FirebaseClientDiagnostics {
   ];
 
   const fields: FirebaseEnvFieldDiagnostic[] = fieldDefs.map(({ key, envName, label }) => {
-    const fromEnv = Boolean(String(envObj[envName] || '').trim());
+    const fromEnv = Boolean(firebaseEnv[key]);
     const fromJson = Boolean(String(fileConfig[key] || '').trim());
     const source: 'env' | 'json' | 'missing' = fromEnv ? 'env' : fromJson ? 'json' : 'missing';
     return {

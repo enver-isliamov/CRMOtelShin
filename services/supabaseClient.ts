@@ -108,14 +108,16 @@ export function getSupabaseConfig(): SupabaseConfig {
     } catch {}
   }
 
-  // 3. Fallback to Vite env variables
-  if (!url && typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_SUPABASE_URL) {
-    url = String((import.meta as any).env.VITE_SUPABASE_URL).trim();
+  // 3. Fallback to Vite env variables (literal import.meta.env.* required for Vite static replacement)
+  const viteSupabaseUrl = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
+  const viteSupabaseKey = String(
+    import.meta.env.VITE_SUPABASE_ANON_KEY || import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || ''
+  ).trim();
+  if (!url && viteSupabaseUrl) {
+    url = viteSupabaseUrl;
   }
-  if (!key && typeof import.meta !== 'undefined') {
-    const env = (import.meta as any).env || {};
-    const envKey = env.VITE_SUPABASE_ANON_KEY || env.VITE_SUPABASE_PUBLISHABLE_KEY;
-    if (envKey) key = String(envKey).trim();
+  if (!key && viteSupabaseKey) {
+    key = viteSupabaseKey;
   }
 
   return { url, key };
