@@ -1,10 +1,18 @@
-
 import React, { useState, useEffect, useCallback } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, Link, useLocation } from 'react-router-dom';
-import { Client, Settings as SettingsType, MessageTemplate, Master, SavedView, UserRole } from './types';
+import type { User } from 'firebase/auth';
+import { Client, Settings as SettingsType, MessageTemplate, Master, SavedView } from './types';
 import { api } from './services/api';
 import { syncManager } from './services/syncManager';
 import { buildUnifiedClients } from './utils/clientGrouping';
+import {
+    subscribeAuthState,
+    signInWithGoogle,
+    signOutUser,
+    isAuthorizedOwner,
+    syncUserProfile,
+    testFirestoreConnection,
+} from './services/firebaseAuth';
 
 // Components
 import { Dashboard } from './components/Dashboard';
@@ -15,6 +23,7 @@ import { Settings } from './components/Settings';
 import { MastersView } from './components/MastersView';
 import { Chat } from './components/Chat';
 import TelegramLK from './components/TelegramLK';
+import { LandingPage } from './components/LandingPage';
 import { ToastContainer, ToastMessage } from './components/ui/Toast';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { NetworkStatusIndicator } from './components/ui/NetworkStatusIndicator';
@@ -29,7 +38,19 @@ import {
     ChatIcon 
 } from './components/icons/Icons';
 
-function Layout({ children, isLoading, onRefresh }: { children?: React.ReactNode, isLoading: boolean, onRefresh: () => void }) {
+function Layout({
+    children,
+    isLoading,
+    onRefresh,
+    userEmail,
+    onSignOut,
+}: {
+    children?: React.ReactNode;
+    isLoading: boolean;
+    onRefresh: () => void;
+    userEmail?: string | null;
+    onSignOut: () => void;
+}) {
     const location = useLocation();
     const isTGLK = location.pathname === '/tg-lk';
 
@@ -63,6 +84,14 @@ function Layout({ children, isLoading, onRefresh }: { children?: React.ReactNode
                             </svg>
                             <span className="hidden md:inline">{isLoading ? 'Обновление...' : 'Обновить'}</span>
                         </button>
+                        <button
+                            type="button"
+                            onClick={onSignOut}
+                            title={userEmail ? `Выйти (${userEmail})` : 'Выйти из аккаунта'}
+                            className="flex items-center justify-center px-2.5 py-1.5 text-xs sm:text-sm font-medium text-gray-600 dark:text-gray-300 border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors whitespace-nowrap"
+                        >
+                            Выйти
+                        </button>
                     </div>
                 </header>
                 <main className="flex-1 overflow-y-auto relative">
@@ -82,7 +111,15 @@ function NavLink({ to, icon, label, active }: { to: string, icon: React.ReactNod
     );
 }
 
-export default function App() {
+function AppShell() {
+  const location = useLocation();
+  const isTGLK = location.pathname === '/tg-lk';
+
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [clients, setClients] = useState<Client[]>([]);
   const [archive, setArchive] = useState<Client[]>([]);
   const [headers, setHeaders] = useState<string[]>([]);
@@ -104,7 +141,27 @@ export default function App() {
     setToasts(prev => prev.filter(t => t.id !== id));
   };
 
+  useEffect(() => {
+    testFirestoreConnection();
+    const unsubscribe = subscribeAuthState((user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+      if (user) {
+        syncUserProfile(user);
+      } else {
+        setClients([]);
+        setArchive([]);
+        setTemplates([]);
+        setMasters([]);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  const authorized = isAuthorizedOwner(authUser);
+
   const fetchData = useCallback(async (isBackground: boolean = false) => {
+    if (!authorized) return;
     if (!isBackground) setIsLoading(true);
     try {
       await syncManager.ensureServerConfig();
@@ -132,20 +189,97 @@ export default function App() {
     } finally {
       if (!isBackground) setIsLoading(false);
     }
-  }, []);
+  }, [authorized]);
 
   useEffect(() => {
-    fetchData();
-  }, [fetchData]);
+    if (authReady && authorized && !isTGLK) {
+      fetchData();
+    }
+  }, [authReady, authorized, isTGLK, fetchData]);
 
   const handleSaveViews = (views: SavedView[]) => {
     setSavedViews(views);
     localStorage.setItem('crm_saved_views', JSON.stringify(views));
   };
 
+  const handleGoogleSignIn = async () => {
+    setAuthError(null);
+    setIsSigningIn(true);
+    try {
+      await signInWithGoogle();
+    } catch (err: any) {
+      setAuthError(err?.message || 'Ошибка входа через Google');
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleSwitchAccount = async () => {
+    setAuthError(null);
+    setIsSigningIn(true);
+    try {
+      await signOutUser();
+      await signInWithGoogle();
+    } catch (err: any) {
+      setAuthError(err?.message || 'Ошибка смены аккаунта Google');
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAuthError(null);
+    await signOutUser();
+  };
+
+  // Public Telegram Mini App route remains accessible inside Telegram
+  if (isTGLK) {
+    return (
+      <ErrorBoundary>
+        <TelegramLK />
+      </ErrorBoundary>
+    );
+  }
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
+        <div className="w-9 h-9 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin" />
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <LandingPage
+        onSignIn={handleGoogleSignIn}
+        isSigningIn={isSigningIn}
+        authError={authError}
+      />
+    );
+  }
+
+  if (!authorized) {
+    return (
+      <LandingPage
+        onSignIn={handleGoogleSignIn}
+        onSwitchAccount={handleSwitchAccount}
+        onSignOut={handleSignOut}
+        isSigningIn={isSigningIn}
+        authError={authError}
+        deniedEmail={authUser.email}
+      />
+    );
+  }
+
   return (
-    <BrowserRouter>
-      <Layout isLoading={isLoading} onRefresh={() => fetchData(false)}>
+    <>
+      <Layout
+        isLoading={isLoading}
+        onRefresh={() => fetchData(false)}
+        userEmail={authUser.email}
+        onSignOut={handleSignOut}
+      >
         <ErrorBoundary>
           <Routes>
             <Route path="/" element={<Dashboard clients={clients} archive={archive} templates={templates} />} />
@@ -165,6 +299,14 @@ export default function App() {
         </ErrorBoundary>
       </Layout>
       <ToastContainer toasts={toasts} removeToast={removeToast} />
+    </>
+  );
+}
+
+export default function App() {
+  return (
+    <BrowserRouter>
+      <AppShell />
     </BrowserRouter>
   );
 }

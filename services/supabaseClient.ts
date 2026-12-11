@@ -8,6 +8,7 @@ import { Client, StorageOrder, Master, MessageTemplate, parseCurrency, parseDura
 import { LocalCRMStorage } from './api';
 import { offlineStorage } from './offlineStorage';
 import { photoStorage } from '../utils/photoStorage';
+import { auth, authFetch, isAuthorizedOwner } from './firebaseAuth';
 
 export interface SupabaseConfig {
   url: string;
@@ -54,7 +55,10 @@ export async function fetchServerPublicConfig(): Promise<{
   hasPostgresUrl?: boolean;
 }> {
   try {
-    const res = await fetch('/api/crm', {
+    if (!isAuthorizedOwner(auth.currentUser)) {
+      return {};
+    }
+    const res = await authFetch('/api/crm', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'get_public_config' }),

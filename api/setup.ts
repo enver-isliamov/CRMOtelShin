@@ -1,6 +1,17 @@
 import { Pool } from 'pg';
+import { verifyFirebaseAdminRequest } from '../utils/firebaseServerAuth';
 
 export default async function handler(req: any, res: any) {
+  try {
+    await verifyFirebaseAdminRequest(req);
+  } catch (authErr: any) {
+    return res.status(401).json({
+      status: 'error',
+      code: 'UNAUTHORIZED',
+      message: authErr?.message || 'Требуется авторизация администратора через Google.',
+    });
+  }
+
   let connectionString = 
     process.env.POSTGRES_URL || 
     process.env.POSTGRES_PRISMA_URL ||

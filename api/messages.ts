@@ -1,4 +1,5 @@
 import { Pool } from 'pg';
+import { verifyFirebaseAdminRequest } from '../utils/firebaseServerAuth';
 
 let cachedPool: Pool | null = null;
 
@@ -46,6 +47,16 @@ async function sendTelegram(method: string, payload: any) {
 }
 
 export default async function handler(req: any, res: any) {
+    try {
+        await verifyFirebaseAdminRequest(req);
+    } catch (authErr: any) {
+        return res.status(401).json({
+            status: 'error',
+            code: 'UNAUTHORIZED',
+            error: authErr?.message || 'Требуется авторизация администратора через Google.',
+        });
+    }
+
     const pool = getDbPool();
 
     if (req.method === 'GET') {

@@ -1,5 +1,6 @@
 import { Pool } from 'pg';
 import crypto from 'crypto';
+import { verifyFirebaseAdminRequest } from '../utils/firebaseServerAuth';
 
 let cachedPool: Pool | null = null;
 
@@ -134,6 +135,66 @@ export default async function handler(req: any, res: any) {
   }
 
   const action = payload.action;
+  const PUBLIC_CRM_ACTIONS = new Set(['get_client_by_chatid', 'submit_lead']);
+
+  if (!PUBLIC_CRM_ACTIONS.has(String(action || ''))) {
+    try {
+      const admin = await verifyFirebaseAdminRequest(req);
+      if (!payload.user) {
+        payload.user = admin.email;
+      }
+    } catch (authErr: any) {
+      return res.status(401).json({
+        status: 'error',
+        code: 'UNAUTHORIZED',
+        message: authErr?.message || 'Требуется авторизация администратора через Google.',
+      });
+    }
+  }
+
+  if (action === 'submit_lead') {
+    const rawName = String(payload.name || '').trim().slice(0, 180);
+    const rawPhone = String(payload.phone || '').trim().slice(0, 40);
+    const rawChatId = String(payload.chatId || '').trim().slice(0, 64);
+    const rawUsername = String(payload.username || '').trim().replace(/^@/, '').slice(0, 64);
+
+    if (!rawName || !rawPhone) {
+      return res.status(400).json({ status: 'error', message: 'Укажите имя и контактный телефон.' });
+    }
+
+    const escHtml = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+    const isMiniApp = rawChatId && rawChatId !== 'WEB_SAAS_LANDING';
+    const title = isMiniApp ? '🔥 <b>НОВЫЙ ЛИД ИЗ MINI APP</b>' : '🚀 <b>ЗАЯВКА НА ПОДКЛЮЧЕНИЕ OTELSHIN CRM</b>';
+    const adminMsg = `${title}\n\n👤 <b>Имя / Компания:</b> ${escHtml(rawName)}\n📞 <b>Тел:</b> <code>${escHtml(rawPhone)}</code>${
+      rawUsername ? `\n🔗 <b>TG:</b> @${escHtml(rawUsername)}` : ''
+    }${isMiniApp ? `\n🆔 <b>ID:</b> <code>${escHtml(rawChatId)}</code>` : ''}`;
+
+    const adminTarget = process.env.ADMIN_CHAT_ID?.trim() || (/^-?\d+$/.test(rawChatId) ? rawChatId : '');
+    if (adminTarget && process.env.TELEGRAM_BOT_TOKEN?.trim()) {
+      try {
+        await crmSendMessage(adminTarget, adminMsg);
+      } catch (tgErr) {
+        console.warn('[submit_lead] Telegram delivery failed:', tgErr);
+      }
+    }
+
+    try {
+      const optionalPool = getDbPool();
+      await logHistory(
+        optionalPool,
+        'LEAD',
+        isMiniApp ? 'Mini App' : 'SaaS Landing',
+        isMiniApp ? 'Новая заявка (Mini App)' : 'Новая заявка (SaaS)',
+        `Лид: ${rawName}, ${rawPhone}`
+      );
+    } catch {
+      // Optional DB logging should not block lead acceptance
+    }
+
+    return res.status(200).json({ status: 'success', message: 'Заявка успешно отправлена!' });
+  }
 
   // SPECIAL ACTION: Proxy Google Sheet CSV (no DB required)
   if (action === 'fetch_google_sheet_csv') {
@@ -564,14 +625,6 @@ export default async function handler(req: any, res: any) {
             LIMIT 1
         `, [payload.chatId, String(payload.chatId)]);
         result.client = gcRes2.rows[0]?.data;
-        break;
-
-      case 'submit_lead':
-        const { phone: leadPhone, name: leadName, chatId: leadChatId, username: leadUsername } = payload;
-        const adminMsg = `🔥 <b>НОВЫЙ ЛИД ИЗ MINI APP</b>\n\n👤 <b>Имя:</b> ${leadName}\n📞 <b>Тел:</b> <code>${leadPhone}</code>\n🔗 <b>TG:</b> @${leadUsername || '—'}\n🆔 <b>ID:</b> <code>${leadChatId}</code>`;
-        await crmSendMessage(process.env.ADMIN_CHAT_ID || leadChatId, adminMsg);
-        await logHistory(pool, 'LEAD', user, 'Новая заявка (Mini App)', `Лид: ${leadName}, ${leadPhone}`);
-        result.message = 'Lead submitted';
         break;
 
       case 'getmasters':

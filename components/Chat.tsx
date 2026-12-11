@@ -4,6 +4,7 @@ import { ChatMessage, Client } from '../types';
 import { api } from '../services/api';
 import { getTelegramExternalUrl } from '../utils/debtBilling';
 import { ArrowLeftIcon, ArrowTopRightOnSquareIcon, SearchIcon } from './icons/Icons';
+import { authFetch } from '../services/firebaseAuth';
 
 interface ChatProps {
     clients: Client[];
@@ -72,7 +73,7 @@ export function Chat({ clients }: ChatProps) {
 
     // Fetch backend chat sessions
     useEffect(() => {
-        fetch('/api/messages?mode=chats')
+        authFetch('/api/messages?mode=chats')
             .then(res => {
                 if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
                     return res.json();
@@ -240,7 +241,7 @@ export function Chat({ clients }: ChatProps) {
 
         setIsLoading(true);
         const loadMessages = () =>
-            fetch(`/api/messages?chat_id=${encodeURIComponent(selectedChatId)}`)
+            authFetch(`/api/messages?chat_id=${encodeURIComponent(selectedChatId)}`)
                 .then(res => {
                     if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
                         return res.json();
@@ -261,7 +262,7 @@ export function Chat({ clients }: ChatProps) {
         loadMessages();
 
         const interval = setInterval(() => {
-            fetch(`/api/messages?chat_id=${encodeURIComponent(selectedChatId)}`)
+            authFetch(`/api/messages?chat_id=${encodeURIComponent(selectedChatId)}`)
                 .then(res => {
                     if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
                         return res.json();
@@ -340,7 +341,7 @@ export function Chat({ clients }: ChatProps) {
 
         setIsSending(true);
         try {
-            const resp = await fetch('/api/messages', {
+            const resp = await authFetch('/api/messages', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({

@@ -11,6 +11,7 @@ import {
   setServerHasPostgres,
   supabaseService,
 } from './supabaseClient';
+import { auth, authFetch, isAuthorizedOwner } from './firebaseAuth';
 
 export type DatabaseSyncMode = 'postgres' | 'supabase' | 'offline';
 
@@ -40,21 +41,24 @@ class SyncManager {
       window.addEventListener('online', () => this.handleOnline());
       window.addEventListener('offline', () => this.handleOffline());
 
-      // Periodic queue check every 20 seconds
+      // Periodic queue check every 20 seconds (only when signed in as owner)
       setInterval(() => {
-        if (this.isOnline && !this.isSyncing) {
+        if (this.isOnline && !this.isSyncing && isAuthorizedOwner(auth.currentUser)) {
           this.checkAndProcessQueue();
         }
       }, 20000);
 
-      // Immediate bootstrap + queue flush on boot
+      // Immediate bootstrap + queue flush on boot only if already authenticated
       setTimeout(() => {
-        this.ensureServerConfig().then(() => this.checkAndProcessQueue());
+        if (isAuthorizedOwner(auth.currentUser)) {
+          this.ensureServerConfig().then(() => this.checkAndProcessQueue());
+        }
       }, 600);
     }
   }
 
   public async ensureServerConfig(): Promise<void> {
+    if (!isAuthorizedOwner(auth.currentUser)) return;
     if (this.configBootstrapped) return;
     if (!this.bootstrapPromise) {
       this.bootstrapPromise = fetchServerPublicConfig()
@@ -140,6 +144,11 @@ class SyncManager {
       return { success: false, syncedCount: 0, remainingCount: pending.length };
     }
 
+    if (!isAuthorizedOwner(auth.currentUser)) {
+      const pending = await offlineStorage.getPendingActions();
+      return { success: false, syncedCount: 0, remainingCount: pending.length };
+    }
+
     await this.ensureServerConfig();
 
     const queue = await offlineStorage.getPendingActions();
@@ -166,7 +175,7 @@ class SyncManager {
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), 10000);
           try {
-            const response = await fetch('/api/crm', {
+            const response = await authFetch('/api/crm', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -180,7 +189,9 @@ class SyncManager {
             clearTimeout(timeoutId);
 
             const contentType = response.headers.get('content-type') || '';
-            if (response.ok && contentType.includes('application/json')) {
+            if (response.status === 401 || response.status === 403) {
+              lastItemError = 'Требуется авторизация через Google';
+            } else if (response.ok && contentType.includes('application/json')) {
               const result = await response.json();
               if (result.status === 'success') {
                 wroteToPostgres = true;

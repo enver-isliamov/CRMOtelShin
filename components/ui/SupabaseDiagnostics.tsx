@@ -10,6 +10,7 @@ import {
 import { LocalCRMStorage } from '../../services/api';
 import { syncManager } from '../../services/syncManager';
 import { offlineStorage } from '../../services/offlineStorage';
+import { authFetch } from '../../services/firebaseAuth';
 import { DuplicateMergeModal, DuplicateGroupItem } from '../DuplicateMergeModal';
 
 const DEFAULT_PROJECT_REF = 'jmhtmsptamohfcgsokwc';
@@ -155,7 +156,7 @@ export const SupabaseDiagnostics: React.FC<{
 
   const probeServerDbStats = async (silent: boolean = true) => {
     try {
-      const res = await fetch('/api/crm', {
+      const res = await authFetch('/api/crm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'testconnection' }),
@@ -318,7 +319,7 @@ export const SupabaseDiagnostics: React.FC<{
     setIsRunningSetup(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/setup');
+      const res = await authFetch('/api/setup');
       const data = await res.json();
       if (res.ok && data.status === 'success') {
         notify(data.message || 'Таблицы в Supabase созданы и готовы к работе.', 'success');
@@ -396,7 +397,7 @@ export const SupabaseDiagnostics: React.FC<{
         const dbAlreadyHasRows =
           dbStats.checked && ((dbStats.activeCount ?? 0) + (dbStats.archiveCount ?? 0) > 0);
 
-        const res = await fetch('/api/crm', {
+        const res = await authFetch('/api/crm', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -591,7 +592,7 @@ export const SupabaseDiagnostics: React.FC<{
         return;
       }
 
-      const res = await fetch('/api/crm', {
+      const res = await authFetch('/api/crm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'inspect_duplicates' }),
@@ -629,7 +630,7 @@ export const SupabaseDiagnostics: React.FC<{
         return;
       }
 
-      const res = await fetch('/api/crm', {
+      const res = await authFetch('/api/crm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'cleanup_duplicates' }),
@@ -669,7 +670,7 @@ export const SupabaseDiagnostics: React.FC<{
     setFeedback(null);
     try {
       if (hasVercelPostgres) {
-        const res = await fetch('/api/crm', {
+        const res = await authFetch('/api/crm', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

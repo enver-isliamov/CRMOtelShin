@@ -8,6 +8,7 @@ import {
   setServerHasPostgres,
   supabaseService,
 } from './supabaseClient';
+import { authFetch } from './firebaseAuth';
 import { 
   INITIAL_CLIENTS, 
   INITIAL_ARCHIVE, 
@@ -683,7 +684,7 @@ export class PostgresCRMProvider implements ICRMProvider {
         try {
             let response: Response;
             try {
-                response = await fetch(this.endpoint, {
+                response = await authFetch(this.endpoint, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(finalPayload),
@@ -693,6 +694,11 @@ export class PostgresCRMProvider implements ICRMProvider {
                 return applyLocallyAndSyncOrQueue(`Сервер недоступен (${networkErr?.message})`, true);
             } finally {
                 clearTimeout(timeoutId);
+            }
+
+            if (response.status === 401 || response.status === 403) {
+                const authData = await response.json().catch(() => null);
+                throw new Error(authData?.message || 'Требуется авторизация администратора через Google.');
             }
 
             const contentType = response.headers.get('content-type') || '';
@@ -1180,7 +1186,7 @@ export const api = {
         }
 
         try {
-            const res = await fetch('/api/crm', {
+            const res = await authFetch('/api/crm', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({

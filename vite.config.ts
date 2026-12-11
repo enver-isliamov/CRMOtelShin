@@ -15,6 +15,32 @@ function crmApiDevPlugin() {
             let parsed: any = {};
             try { parsed = JSON.parse(body); } catch (_) {}
 
+            const action = parsed?.action;
+            const isPublicAction = action === 'get_client_by_chatid' || action === 'submit_lead';
+
+            if (!isPublicAction) {
+              try {
+                const { verifyFirebaseAdminRequest } = await import('./utils/firebaseServerAuth');
+                await verifyFirebaseAdminRequest({ headers: req.headers });
+              } catch (authErr: any) {
+                res.statusCode = 401;
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({
+                  status: 'error',
+                  code: 'UNAUTHORIZED',
+                  message: authErr?.message || 'Требуется авторизация администратора через Google.',
+                }));
+                return;
+              }
+            }
+
+            if (action === 'submit_lead') {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ status: 'success', message: 'Заявка успешно отправлена!' }));
+              return;
+            }
+
             // Google Sheets CSV proxy does not require Postgres
             if (parsed && parsed.action === 'fetch_google_sheet_csv' && parsed.url) {
               try {
@@ -226,9 +252,24 @@ function crmApiDevPlugin() {
         }
 
         if (url === '/api/messages') {
-          res.statusCode = 200;
-          res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify([]));
+          (async () => {
+            try {
+              const { verifyFirebaseAdminRequest } = await import('./utils/firebaseServerAuth');
+              await verifyFirebaseAdminRequest({ headers: req.headers });
+            } catch (authErr: any) {
+              res.statusCode = 401;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({
+                status: 'error',
+                code: 'UNAUTHORIZED',
+                error: authErr?.message || 'Требуется авторизация администратора через Google.',
+              }));
+              return;
+            }
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify([]));
+          })();
           return;
         }
 
