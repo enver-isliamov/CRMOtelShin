@@ -97,11 +97,59 @@ const generateContractNumber = () => {
     return `${year}${month}${day}-${hours}${minutes}${seconds}`;
 }
 
+const computeAutoMonthlyPrice = (
+    tireGroups: TireGroup[],
+    draftGroup: TireGroup | null
+): { totalMonthlyPrice: number; totalTireCount: number; anyRims: boolean; combinedDot: string } => {
+    const calcGroups = [...tireGroups];
+    if (draftGroup && draftGroup.diameter) {
+        const existingIdx = calcGroups.findIndex(g => g.id === draftGroup.id);
+        if (existingIdx > -1) {
+            calcGroups[existingIdx] = draftGroup;
+        } else {
+            calcGroups.push(draftGroup);
+        }
+    }
+
+    let totalMonthlyPrice = 0;
+    let totalTireCount = 0;
+    let anyRims = false;
+    let combinedDot = '';
+
+    if (calcGroups.length > 0) {
+        calcGroups.forEach(group => {
+            totalTireCount += group.count;
+            if (group.hasRims === 'Да') anyRims = true;
+
+            const pricePerSet = PRICE_BY_DIAMETER[group.diameter] || DEFAULT_PRICE;
+            const pricePerTire = pricePerSet / 4;
+
+            let groupCost = pricePerTire * group.count;
+
+            if (group.hasRims === 'Да') {
+                groupCost += (100 / 4) * group.count;
+            }
+
+            totalMonthlyPrice += groupCost;
+
+            if (group.dot) {
+                combinedDot += `${group.brand} R${group.diameter}: ${group.dot}\n`;
+            }
+        });
+    } else if (!draftGroup?.diameter) {
+        totalTireCount = 4;
+        totalMonthlyPrice = DEFAULT_PRICE;
+    }
+
+    return { totalMonthlyPrice, totalTireCount, anyRims, combinedDot };
+};
+
 const calculateAllFields = (
     baseData: Partial<Client>,
     tireGroups: TireGroup[],
     draftGroup: TireGroup | null,
-    selectedServices: OrderServiceItem[]
+    selectedServices: OrderServiceItem[],
+    options?: { preserveManualPrice?: boolean }
 ): Partial<Client> => {
     const nextState = { ...baseData };
 
@@ -121,60 +169,27 @@ const calculateAllFields = (
         }
     }
     
-    // 2. Calculate Prices from Groups
-    let calcGroups = [...tireGroups];
-    if (draftGroup && draftGroup.diameter) {
-        const existingIdx = calcGroups.findIndex(g => g.id === draftGroup.id);
-        if (existingIdx > -1) {
-            calcGroups[existingIdx] = draftGroup;
-        } else {
-            calcGroups.push(draftGroup);
-        }
-    }
-
+    // 2. Calculate Prices from Groups (or preserve manual/personal monthly rate)
     const storageMonths = Number(nextState['Срок']) || 0;
-    
-    let totalMonthlyPrice = 0;
-    let totalTireCount = 0;
-    let anyRims = false;
-    let combinedDot = '';
+    const { totalMonthlyPrice, totalTireCount, anyRims, combinedDot } = computeAutoMonthlyPrice(tireGroups, draftGroup);
 
-    if (calcGroups.length > 0) {
-        calcGroups.forEach(group => {
-            totalTireCount += group.count;
-            if (group.hasRims === 'Да') anyRims = true;
-            
-            const pricePerSet = PRICE_BY_DIAMETER[group.diameter] || DEFAULT_PRICE;
-            const pricePerTire = pricePerSet / 4;
-            
-            let groupCost = pricePerTire * group.count;
+    const rawManualPrice = baseData['Цена за месяц'] as unknown;
+    const effectiveMonthlyPrice = options?.preserveManualPrice
+        ? (rawManualPrice === '' || rawManualPrice === undefined || rawManualPrice === null
+            ? 0
+            : Math.max(0, Number(rawManualPrice) || 0))
+        : totalMonthlyPrice;
 
-            if (group.hasRims === 'Да') {
-                groupCost += (100 / 4) * group.count;
-            }
-            
-            totalMonthlyPrice += groupCost;
-
-            if (group.dot) {
-                combinedDot += `${group.brand} R${group.diameter}: ${group.dot}\n`;
-            }
-        });
-    } else {
-         if (!draftGroup?.diameter) {
-             // Fallback default if no groups
-             totalTireCount = 4;
-             totalMonthlyPrice = DEFAULT_PRICE; 
-         }
-    }
-    
     nextState['Кол-во шин'] = totalTireCount;
-    nextState['Цена за месяц'] = totalMonthlyPrice;
+    if (!options?.preserveManualPrice) {
+        nextState['Цена за месяц'] = totalMonthlyPrice;
+    }
     nextState['Наличие дисков'] = anyRims ? 'Да' : 'Нет';
     if (combinedDot) nextState['DOT-код'] = combinedDot.trim();
 
     // 3. Total Amount Calculation (Storage + Additional Services)
     const servicesTotal = calculateServicesTotal(selectedServices);
-    const totalAmount = totalMonthlyPrice * storageMonths + servicesTotal;
+    const totalAmount = effectiveMonthlyPrice * storageMonths + servicesTotal;
 
     const legacyFlags = buildLegacyServiceFlags(selectedServices);
     nextState['Услуга: Вывоз'] = legacyFlags['Услуга: Вывоз'];
@@ -265,7 +280,12 @@ const parseGroupsFromClient = (client?: Partial<Client>): TireGroup[] => {
             count: count,
             season: client['Сезон'] || 'Лето',
             hasRims: client['Наличие дисков'] || 'Нет',
-            pricePerMonth: Number(client['Цена за месяц']) || DEFAULT_PRICE, 
+            pricePerMonth:
+                client['Цена за месяц'] !== undefined &&
+                client['Цена за месяц'] !== null &&
+                String(client['Цена за месяц']) !== ''
+                    ? Math.max(0, Number(client['Цена за месяц']) || 0)
+                    : DEFAULT_PRICE, 
             dot: '' 
         };
     });
@@ -428,7 +448,13 @@ export const AddClient: React.FC<{
     });
     
     const [isInitialized, setIsInitialized] = useState(false);
+    const [isManualMonthlyPrice, setIsManualMonthlyPrice] = useState(false);
     const justLoadedRef = useRef(false);
+
+    const autoMonthlyPrice = useMemo(
+        () => computeAutoMonthlyPrice(tireGroups, draftGroup).totalMonthlyPrice,
+        [tireGroups, draftGroup]
+    );
 
     // Recommended wash tier auto-detected from entered tire groups
     const washInfo = useMemo(
@@ -464,6 +490,7 @@ export const AddClient: React.FC<{
         setTireGroups([]);
         setDraftGroup(null);
         setSelectedServices([]);
+        setIsManualMonthlyPrice(false);
         setIsInitialized(false);
         justLoadedRef.current = false;
     }, [mode, sourceClient?.id]);
@@ -481,14 +508,30 @@ export const AddClient: React.FC<{
                 setTireGroups(extractedGroups);
                 
                 if (mode === 'edit') {
-                    // In edit mode, we want to respect the DB values initially, 
-                    // so we flag to skip the next recalculation effect
+                    // Preserve personal monthly price (including 0 RUB) if it differs from standard tariff
+                    const autoPriceForClient = computeAutoMonthlyPrice(extractedGroups, null).totalMonthlyPrice;
+                    const storedMonthly = Number(sourceClient['Цена за месяц']);
+                    if (
+                        sourceClient['Цена за месяц'] !== undefined &&
+                        sourceClient['Цена за месяц'] !== null &&
+                        (storedMonthly === 0 || storedMonthly !== autoPriceForClient)
+                    ) {
+                        setIsManualMonthlyPrice(true);
+                    }
                     justLoadedRef.current = true;
                 } else {
                     // For reorder, we want to recalc immediately based on the restored tires + new defaults
                     setFormData(prev => calculateAllFields(prev, extractedGroups, null, restoredServices));
                 }
             } else if (mode === 'edit') {
+                const storedMonthly = Number(sourceClient['Цена за месяц']);
+                if (
+                    sourceClient['Цена за месяц'] !== undefined &&
+                    sourceClient['Цена за месяц'] !== null &&
+                    (storedMonthly === 0 || storedMonthly !== DEFAULT_PRICE)
+                ) {
+                    setIsManualMonthlyPrice(true);
+                }
                 justLoadedRef.current = true;
             }
             
@@ -503,7 +546,7 @@ export const AddClient: React.FC<{
         }
     }, [sourceClient, mode, isInitialized]);
 
-    // Recalculate fields whenever tire groups, dates, or additional services change
+    // Recalculate fields whenever tire groups, dates, monthly price, or additional services change
     useEffect(() => {
         // Skip recalculation if we just loaded the data in Edit mode (preserving existing DB values)
         if (justLoadedRef.current) {
@@ -511,8 +554,12 @@ export const AddClient: React.FC<{
             return;
         }
 
-        setFormData(prev => calculateAllFields(prev, tireGroups, draftGroup, selectedServices));
-    }, [tireGroups, draftGroup, formData['Срок'], formData['Начало'], selectedServices]);
+        setFormData(prev =>
+            calculateAllFields(prev, tireGroups, draftGroup, selectedServices, {
+                preserveManualPrice: isManualMonthlyPrice,
+            })
+        );
+    }, [tireGroups, draftGroup, formData['Срок'], formData['Начало'], formData['Цена за месяц'], selectedServices, isManualMonthlyPrice]);
 
     const [description, setDescription] = useState('');
     const [filesToUpload, setFilesToUpload] = useState<File[]>([]);
@@ -537,6 +584,19 @@ export const AddClient: React.FC<{
         const { name, value, type } = e.target;
         const isCheckbox = type === 'checkbox';
         const { checked } = isCheckbox ? (e.target as HTMLInputElement) : { checked: false };
+
+        if (name === 'Цена за месяц') {
+            setIsManualMonthlyPrice(true);
+            const numericPrice = value === '' ? 0 : Math.max(0, Number(value) || 0);
+            const months = Number(formData['Срок']) || 0;
+            const servicesTotal = calculateServicesTotal(selectedServices);
+            handleChange({
+                'Цена за месяц': (value === '' ? '' : numericPrice) as any,
+                'Общая сумма': numericPrice * months + servicesTotal,
+            });
+            return;
+        }
+
         handleChange({ [name]: isCheckbox ? checked : value });
     };
 
@@ -622,7 +682,15 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>Долг:</b> ${formatCurrency(cli
         setIsSubmitting(true);
 
         // 2. Prepare Payload (Blocking UI)
-        let dataForSubmission = { ...formData };
+        const normalizedMonthly = Math.max(0, Number(formData['Цена за месяц']) || 0);
+        const normalizedDebt = Math.max(0, Number(formData['Долг']) || 0);
+        const normalizedTotal = Math.max(0, Number(formData['Общая сумма']) || 0);
+        let dataForSubmission: Partial<Client> = {
+            ...formData,
+            'Цена за месяц': normalizedMonthly,
+            'Долг': normalizedDebt,
+            'Общая сумма': normalizedTotal,
+        };
         if (!dataForSubmission.id) {
              dataForSubmission.id = `c${Date.now()}_${Math.floor(Math.random() * 1000)}`;
         }
@@ -1336,12 +1404,38 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>Долг:</b> ${formatCurrency(cli
                                             label="Цена за месяц, ₽" 
                                             name="Цена за месяц" 
                                             type="number" 
+                                            min={0}
                                             inputMode="numeric" 
-                                            value={formData['Цена за месяц']} 
+                                            value={formData['Цена за месяц'] ?? 0} 
                                             onChange={handleInputChange}
+                                            onBlur={() => {
+                                                if ((formData['Цена за месяц'] as unknown) === '') {
+                                                    handleChange({ 'Цена за месяц': 0 });
+                                                }
+                                            }}
                                             className="!bg-emerald-50/50 dark:!bg-emerald-950/20 !border-emerald-300 dark:!border-emerald-800 focus:!ring-emerald-500 text-emerald-800 dark:text-emerald-200 font-bold text-base"
-                                            helperText="Авторасчет (можно скорректировать вручную)"
+                                            helperText={
+                                                isManualMonthlyPrice
+                                                    ? 'Персональный тариф (итого пересчитано вручную)'
+                                                    : 'Авторасчет (можно указать 0 ₽ или любую цену)'
+                                            }
                                         />
+                                        {isManualMonthlyPrice && (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setIsManualMonthlyPrice(false);
+                                                    setFormData(prev =>
+                                                        calculateAllFields(prev, tireGroups, draftGroup, selectedServices, {
+                                                            preserveManualPrice: false,
+                                                        })
+                                                    );
+                                                }}
+                                                className="mt-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                                            >
+                                                Вернуть авторасчет ({autoMonthlyPrice} ₽/мес)
+                                            </button>
+                                        )}
                                     </div>
 
                                     <div>

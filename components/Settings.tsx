@@ -78,17 +78,112 @@ const GeneralSettingsTab: React.FC<{
     showToast: (message: string, type: 'success' | 'error') => void;
 }> = ({ settings, onChange, showToast }) => {
     const [isUpdatingWebhook, setIsUpdatingWebhook] = useState(false);
+    const [botStatus, setBotStatus] = useState<{
+        loading: boolean;
+        hasBotToken?: boolean;
+        hasAdminChatId?: boolean;
+        botUsername?: string;
+        botFirstName?: string;
+        webhookUrl?: string;
+        expectedWebhookUrl?: string;
+        pendingCount?: number;
+        lastError?: string;
+        errorMessage?: string;
+    }>({ loading: true });
 
-    const handleUpdateWebhook = async () => {
+    const currentOriginWebhook =
+        typeof window !== 'undefined' && window.location.origin.startsWith('https://')
+            ? `${window.location.origin}/api/bot`
+            : '';
+
+    const loadBotStatus = async (silent = false) => {
+        if (!silent) setIsUpdatingWebhook(true);
+        try {
+            const res = await fetch('/api/crm', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'get_bot_status',
+                    webhookUrl: currentOriginWebhook || undefined,
+                })
+            });
+            const result = await res.json();
+            if (result.status === 'success') {
+                const info = result.info || {};
+                const nextStatus = {
+                    loading: false,
+                    hasBotToken: true,
+                    hasAdminChatId: Boolean(result.hasAdminChatId),
+                    botUsername: result.botInfo?.username,
+                    botFirstName: result.botInfo?.first_name,
+                    webhookUrl: info.url || '',
+                    expectedWebhookUrl: currentOriginWebhook || result.expectedWebhookUrl || '',
+                    pendingCount: info.pending_update_count ?? 0,
+                    lastError: info.last_error_message || '',
+                    errorMessage: undefined,
+                };
+                setBotStatus(nextStatus);
+                if (!silent) {
+                    const msg = `Бот @${nextStatus.botUsername || '?'} · Webhook: ${nextStatus.webhookUrl || 'не задан'} · В очереди: ${nextStatus.pendingCount}${nextStatus.lastError ? ` · Ошибка: ${nextStatus.lastError}` : ''}`;
+                    showToast(msg, nextStatus.lastError || !nextStatus.webhookUrl ? 'error' : 'success');
+                }
+            } else {
+                setBotStatus({
+                    loading: false,
+                    hasBotToken: Boolean(result.hasBotToken),
+                    hasAdminChatId: Boolean(result.hasAdminChatId),
+                    expectedWebhookUrl: currentOriginWebhook || result.expectedWebhookUrl || '',
+                    errorMessage: result.message || 'Не удалось проверить статус бота',
+                });
+                if (!silent) {
+                    showToast(result.message || 'Ошибка проверки бота', 'error');
+                }
+            }
+        } catch (e: any) {
+            setBotStatus(prev => ({
+                ...prev,
+                loading: false,
+                errorMessage: e?.message || 'Сервер не отвечает',
+            }));
+            if (!silent) {
+                showToast(`Ошибка проверки: ${e.message}`, 'error');
+            }
+        } finally {
+            if (!silent) setIsUpdatingWebhook(false);
+        }
+    };
+
+    useEffect(() => {
+        loadBotStatus(true);
+    }, []);
+
+    const handleUpdateWebhook = async (dropPendingUpdates = false) => {
         setIsUpdatingWebhook(true);
         try {
             const res = await fetch('/api/crm', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: 'set_bot_webhook' })
+                body: JSON.stringify({
+                    action: 'set_bot_webhook',
+                    webhookUrl: currentOriginWebhook || undefined,
+                    dropPendingUpdates,
+                })
             });
             const result = await res.json();
             if (result.status === 'success') {
+                const info = result.info || {};
+                setBotStatus({
+                    loading: false,
+                    hasBotToken: true,
+                    hasAdminChatId: botStatus.hasAdminChatId,
+                    botUsername: result.botInfo?.username || botStatus.botUsername,
+                    botFirstName: result.botInfo?.first_name || botStatus.botFirstName,
+                    webhookUrl: info.url || result.webhookUrl || currentOriginWebhook,
+                    expectedWebhookUrl: currentOriginWebhook || result.webhookUrl || '',
+                    pendingCount: info.pending_update_count ?? 0,
+                    lastError: info.last_error_message || '',
+                    errorMessage: undefined,
+                });
                 showToast(result.message, 'success');
             } else {
                 throw new Error(result.message);
@@ -100,28 +195,9 @@ const GeneralSettingsTab: React.FC<{
         }
     };
 
-    const handleCheckWebhook = async () => {
-        setIsUpdatingWebhook(true);
-        try {
-            const res = await fetch('/api/crm', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: 'get_webhook_info' })
-            });
-            const result = await res.json();
-            if (result.status === 'success' && result.info) {
-                const info = result.info;
-                const msg = `Webhook: ${info.url || 'не задан'} · В очереди: ${info.pending_update_count ?? 0}${info.last_error_message ? ` · Ошибка: ${info.last_error_message}` : ''}`;
-                showToast(msg, info.last_error_message ? 'error' : 'success');
-            } else {
-                throw new Error(result.message);
-            }
-        } catch (e: any) {
-            showToast(`Ошибка проверки: ${e.message}`, 'error');
-        } finally {
-            setIsUpdatingWebhook(false);
-        }
-    };
+    const webhookMismatch =
+        Boolean(botStatus.expectedWebhookUrl) &&
+        botStatus.webhookUrl !== botStatus.expectedWebhookUrl;
 
     return (
         <div className="space-y-6">
@@ -165,31 +241,93 @@ const GeneralSettingsTab: React.FC<{
                         />
                     </div>
 
-                    {/* WEBHOOK SETUP SECTION (6.5) */}
-                    <div className="p-4 bg-indigo-50 dark:bg-indigo-900/20 rounded-lg border border-indigo-100 dark:border-indigo-800">
-                        <h4 className="text-sm font-bold text-indigo-700 dark:text-indigo-300 flex items-center gap-2 mb-2">
-                            <BotIcon /> Настройка Telegram Webhook
-                        </h4>
-                        <p className="text-xs text-indigo-600 dark:text-indigo-400 mb-4">
-                            Нажмите кнопку ниже, чтобы переключить бота на новый эндпоинт Vercel (<code>/api/bot</code>). 
-                            Бот перестанет работать через Google Script и начнет использовать Postgres.
-                        </p>
-                        <div className="flex gap-2">
+                    {/* WEBHOOK SETUP SECTION */}
+                    <div className="p-4 bg-indigo-50/90 dark:bg-indigo-900/20 rounded-xl border border-indigo-200 dark:border-indigo-800 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="text-sm font-bold text-indigo-800 dark:text-indigo-200 flex items-center gap-2">
+                                <BotIcon /> Telegram Бот и Webhook
+                            </h4>
+                            {botStatus.botUsername && (
+                                <span className="text-xs font-semibold px-2 py-0.5 rounded-md bg-white/80 dark:bg-gray-800 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-700">
+                                    @{botStatus.botUsername}
+                                </span>
+                            )}
+                        </div>
+
+                        {botStatus.loading ? (
+                            <p className="text-xs text-indigo-600 dark:text-indigo-400">Проверка токена и статуса Webhook...</p>
+                        ) : botStatus.errorMessage ? (
+                            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200 space-y-1">
+                                <p className="font-semibold">{botStatus.errorMessage}</p>
+                                {!botStatus.hasBotToken && (
+                                    <p className="opacity-85">
+                                        Если вы добавили <code>TELEGRAM_BOT_TOKEN</code> в секреты/переменные Vercel, сделайте <b>Redeploy</b>, чтобы серверная функция увидела новый токен.
+                                    </p>
+                                )}
+                            </div>
+                        ) : (
+                            <div className="p-3 rounded-lg bg-white/80 dark:bg-gray-900/60 border border-indigo-100 dark:border-indigo-800/70 text-xs space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-gray-500 dark:text-gray-400">Токен на сервере:</span>
+                                    <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                        Активен ({botStatus.botFirstName || 'Бот'}{botStatus.botUsername ? ` · @${botStatus.botUsername}` : ''})
+                                    </span>
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-gray-500 dark:text-gray-400">Текущий Webhook:</span>
+                                    <span className={`font-mono break-all text-right ${botStatus.webhookUrl && !webhookMismatch ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-amber-700 dark:text-amber-400 font-semibold'}`}>
+                                        {botStatus.webhookUrl || 'Не привязан (пусто)'}
+                                    </span>
+                                </div>
+                                {webhookMismatch && (
+                                    <p className="text-amber-700 dark:text-amber-300 pt-1">
+                                        Webhook не совпадает с текущим доменом (<code>{botStatus.expectedWebhookUrl}</code>). Нажмите «Привязать бота к этому сайту».
+                                    </p>
+                                )}
+                                {(botStatus.pendingCount ?? 0) > 0 && (
+                                    <p className="text-amber-700 dark:text-amber-300">
+                                        Сообщений в очереди Telegram: <b>{botStatus.pendingCount}</b>
+                                    </p>
+                                )}
+                                {botStatus.lastError && (
+                                    <div className="p-2 mt-1 rounded bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300">
+                                        <b>Последняя ошибка доставки Telegram:</b> {botStatus.lastError}
+                                        {botStatus.lastError.includes('401') && (
+                                            <span className="block mt-1 opacity-90">
+                                                Подсказка: ошибка 401 обычно означает включённую защиту Vercel Deployment Protection для preview-домена или привязку к старому URL. Нажмите «Привязать бота к этому сайту» на боевом домене или отключите Deployment Protection в настройках Vercel.
+                                            </span>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        <div className="flex flex-wrap gap-2">
                             <Button 
-                                onClick={handleUpdateWebhook} 
+                                onClick={() => handleUpdateWebhook(false)} 
                                 disabled={isUpdatingWebhook}
                                 className="!bg-indigo-600 hover:!bg-indigo-700 !text-white text-sm"
                             >
-                                {isUpdatingWebhook ? 'Привязка...' : 'Привязать бота к Vercel'}
+                                {isUpdatingWebhook ? 'Привязка...' : 'Привязать бота к этому сайту'}
                             </Button>
                             <Button 
-                                onClick={handleCheckWebhook} 
+                                onClick={() => loadBotStatus(false)} 
                                 disabled={isUpdatingWebhook}
                                 variant="outline"
                                 className="text-sm"
                             >
                                 Проверить статус
                             </Button>
+                            {(botStatus.pendingCount ?? 0) > 0 && (
+                                <Button
+                                    onClick={() => handleUpdateWebhook(true)}
+                                    disabled={isUpdatingWebhook}
+                                    variant="outline"
+                                    className="text-sm"
+                                >
+                                    Перепривязать и сбросить очередь ({botStatus.pendingCount})
+                                </Button>
+                            )}
                         </div>
                     </div>
 
@@ -198,6 +336,11 @@ const GeneralSettingsTab: React.FC<{
             <div className="p-4 bg-gray-100 dark:bg-gray-800 rounded-md">
                 <p className="text-sm text-gray-700 dark:text-gray-300">
                     <b>Токен Telegram бота</b> задаётся в переменных окружения (<code>TELEGRAM_BOT_TOKEN</code>).
+                    {botStatus.hasAdminChatId === false && (
+                        <span className="block text-xs text-gray-500 dark:text-gray-400 mt-1">
+                            Переменная <code>ADMIN_CHAT_ID</code> не задана — заявки из бота не будут пересылаться администратору, пока она не добавлена в переменные окружения.
+                        </span>
+                    )}
                 </p>
             </div>
             <Input 

@@ -56,30 +56,58 @@ async function logHistory(pool: Pool, clientId: string, user: string, action: st
 }
 
 // Send a Telegram message using the bot token from environment variables.
-async function crmSendMessage(chatId: string | number, message: string) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  if (!token) return;
-  
-  const sanitized = message
+async function crmSendMessage(chatId: string | number, message: string): Promise<{ ok: boolean; description?: string }> {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token) {
+    throw new Error("TELEGRAM_BOT_TOKEN не задан в переменных окружения (Secrets / Vercel).");
+  }
+  if (!chatId) {
+    throw new Error("Не указан Chat ID получателя.");
+  }
+
+  const sanitized = String(message || '')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/p>/gi, '\n')
     .replace(/<p.*?>/gi, '')
     .replace(/&nbsp;/g, ' ')
     .trim();
 
-  try {
-    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: String(chatId),
-        text: sanitized,
-        parse_mode: 'HTML'
-      })
-    });
-  } catch (e) {
-    console.error("TG Send failed:", e);
+  const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: String(chatId),
+      text: sanitized,
+      parse_mode: 'HTML'
+    })
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.description || `Ошибка Telegram API (HTTP ${resp.status})`);
   }
+  return data;
+}
+
+function resolveWebhookUrl(req: any, payload: any): string {
+  const requested = typeof payload?.webhookUrl === 'string' ? payload.webhookUrl.trim() : '';
+  if (requested && requested.startsWith('https://') && !requested.includes('localhost') && !requested.includes('127.0.0.1')) {
+    return requested;
+  }
+
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.replace(/^https?:\/\//, '')}/api/bot`;
+  }
+
+  const forwardedHost = req?.headers?.['x-forwarded-host'] || req?.headers?.host || '';
+  if (forwardedHost && !String(forwardedHost).includes('localhost') && !String(forwardedHost).includes('127.0.0.1')) {
+    return `https://${String(forwardedHost).split(',')[0].trim()}/api/bot`;
+  }
+
+  if (process.env.VERCEL_URL) {
+    return `https://${process.env.VERCEL_URL.replace(/^https?:\/\//, '')}/api/bot`;
+  }
+
+  return '';
 }
 
 // Legacy GAS sync neutralized to ensure full independence from Google Apps Script
@@ -152,7 +180,7 @@ export default async function handler(req: any, res: any) {
     }
   }
 
-  // ACTION: Return public Supabase configuration if defined in Vercel Environment Variables
+  // ACTION: Return public Supabase & Bot configuration flags
   if (action === 'get_public_config') {
     const hasPg = Boolean(
       process.env.POSTGRES_URL ||
@@ -178,8 +206,124 @@ export default async function handler(req: any, res: any) {
         process.env.SUPABASE_KEY ||
         '',
       hasPostgres: hasPg,
-      hasPostgresUrl: hasPg
+      hasPostgresUrl: hasPg,
+      hasBotToken: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+      hasAdminChatId: Boolean(process.env.ADMIN_CHAT_ID?.trim())
     });
+  }
+
+  // TELEGRAM BOT ACTIONS (do not require Postgres connection)
+  if (action === 'get_bot_status' || action === 'get_webhook_info') {
+    const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+    const expectedWebhookUrl = resolveWebhookUrl(req, payload);
+    if (!botToken) {
+      return res.status(200).json({
+        status: 'error',
+        code: 'NO_BOT_TOKEN',
+        hasBotToken: false,
+        hasAdminChatId: Boolean(process.env.ADMIN_CHAT_ID?.trim()),
+        expectedWebhookUrl,
+        message: 'Переменная TELEGRAM_BOT_TOKEN не найдена на сервере (Vercel Secrets / Environment Variables). После добавления токена сделайте Redeploy.'
+      });
+    }
+    try {
+      const [meRes, infoRes] = await Promise.all([
+        fetch(`https://api.telegram.org/bot${botToken}/getMe`),
+        fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`)
+      ]);
+      const meData = await meRes.json();
+      const infoData = await infoRes.json();
+      if (!meData?.ok) {
+        return res.status(200).json({
+          status: 'error',
+          code: 'INVALID_BOT_TOKEN',
+          hasBotToken: true,
+          hasAdminChatId: Boolean(process.env.ADMIN_CHAT_ID?.trim()),
+          expectedWebhookUrl,
+          message: `Токен Telegram недействителен: ${meData?.description || 'Ошибка проверки getMe'}`
+        });
+      }
+      return res.status(200).json({
+        status: 'success',
+        hasBotToken: true,
+        hasAdminChatId: Boolean(process.env.ADMIN_CHAT_ID?.trim()),
+        expectedWebhookUrl,
+        botInfo: meData.result,
+        info: infoData.result
+      });
+    } catch (tgErr: any) {
+      return res.status(200).json({
+        status: 'error',
+        hasBotToken: true,
+        hasAdminChatId: Boolean(process.env.ADMIN_CHAT_ID?.trim()),
+        expectedWebhookUrl,
+        message: `Ошибка связи с Telegram API: ${tgErr?.message || tgErr}`
+      });
+    }
+  }
+
+  if (action === 'set_bot_webhook') {
+    const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+    if (!botToken) {
+      return res.status(200).json({
+        status: 'error',
+        code: 'NO_BOT_TOKEN',
+        message: 'TELEGRAM_BOT_TOKEN не задан на сервере. Добавьте токен в Secrets / Vercel и переразверните проект.'
+      });
+    }
+    const webhookUrl = resolveWebhookUrl(req, payload);
+    if (!webhookUrl) {
+      return res.status(200).json({
+        status: 'error',
+        message: 'Не удалось определить публичный HTTPS URL домена (Vercel / Host). Откройте приложение по боевому домену и повторите попытку.'
+      });
+    }
+    try {
+      const hookResponse = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: webhookUrl,
+          allowed_updates: ['message', 'callback_query'],
+          drop_pending_updates: Boolean(payload?.dropPendingUpdates)
+        })
+      });
+      const hookData = await hookResponse.json();
+      if (!hookData?.ok) {
+        return res.status(200).json({
+          status: 'error',
+          message: `Telegram отклонил Webhook (${webhookUrl}): ${hookData?.description || 'Неизвестная ошибка'}`
+        });
+      }
+      const [meRes, infoRes] = await Promise.all([
+        fetch(`https://api.telegram.org/bot${botToken}/getMe`),
+        fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`)
+      ]);
+      const meData = await meRes.json().catch(() => null);
+      const infoData = await infoRes.json().catch(() => null);
+
+      return res.status(200).json({
+        status: 'success',
+        message: `Webhook привязан к ${webhookUrl}`,
+        webhookUrl,
+        botInfo: meData?.result || null,
+        info: infoData?.result || null
+      });
+    } catch (hookErr: any) {
+      return res.status(200).json({
+        status: 'error',
+        message: `Ошибка привязки Webhook: ${hookErr?.message || hookErr}`
+      });
+    }
+  }
+
+  if (action === 'sendMessage') {
+    try {
+      await crmSendMessage(payload.chatId, payload.message);
+      return res.status(200).json({ status: 'success', message: 'Сообщение отправлено' });
+    } catch (msgErr: any) {
+      return res.status(200).json({ status: 'error', message: msgErr?.message || 'Ошибка отправки в Telegram' });
+    }
   }
   
   let pool;
@@ -469,30 +613,9 @@ export default async function handler(req: any, res: any) {
         result.logs = lRes.rows;
         break;
 
-      case 'sendMessage':
-        await crmSendMessage(payload.chatId, payload.message);
-        result.message = "Сообщение отправлено";
-        break;
-
       case 'reset_db':
         await pool.query('TRUNCATE clients, history, masters, templates, bot_sessions');
         result.message = "Database reset successful";
-        break;
-
-      case 'set_bot_webhook':
-        const botToken = process.env.TELEGRAM_BOT_TOKEN;
-        const webhookUrl = `https://${process.env.VERCEL_URL}/api/bot`;
-        const hookResponse = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook?url=${webhookUrl}`);
-        const hookData = await hookResponse.json();
-        result.message = hookData.description || "Webhook updated";
-        break;
-
-      case 'get_webhook_info':
-        const tokenInfo = process.env.TELEGRAM_BOT_TOKEN;
-        if (!tokenInfo) throw new Error("TELEGRAM_BOT_TOKEN is not set");
-        const infoRes = await fetch(`https://api.telegram.org/bot${tokenInfo}/getWebhookInfo`);
-        const infoData = await infoRes.json();
-        result.info = infoData.result;
         break;
 
       case 'uploadfile':

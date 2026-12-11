@@ -15,7 +15,13 @@ function getCleanConnectionString(url: string) {
 
 function getDbPool() {
     if (cachedPool) return cachedPool;
-    const rawConnectionString = process.env.POSTGRES_URL || process.env.STOREGE_POSTGRES_URL;
+    const rawConnectionString =
+        process.env.POSTGRES_URL ||
+        process.env.POSTGRES_PRISMA_URL ||
+        process.env.STOREGE_POSTGRES_URL ||
+        process.env.POSTGRES_URL_NON_POOLING ||
+        process.env.SUPABASE_DB_URL ||
+        process.env.DATABASE_URL;
     if (!rawConnectionString) throw new Error("POSTGRES_URL is not defined");
     
     const connectionString = getCleanConnectionString(rawConnectionString);

@@ -288,7 +288,10 @@ export const SeasonalSwapModal: React.FC<SeasonalSwapModalProps> = ({
     const [storageCell, setStorageCell] = useState(client['Ячейка'] || '');
     const [storageWarehouse, setStorageWarehouse] = useState(client['Склад хранения'] || 'Основной');
     const [storageMonths, setStorageMonths] = useState<number>(6); // standard 6 months season
-    const [pricePerMonth, setPricePerMonth] = useState<number>(client['Цена за месяц'] || 600);
+    const [pricePerMonth, setPricePerMonth] = useState<number>(client['Цена за месяц'] ?? 600);
+    const [isManualPrice, setIsManualPrice] = useState<boolean>(
+        client['Цена за месяц'] === 0
+    );
     
     // Services
     const [washService, setWashService] = useState<boolean>(true); // default tire wash during season swap
@@ -360,8 +363,9 @@ export const SeasonalSwapModal: React.FC<SeasonalSwapModalProps> = ({
         }));
     }, [client, archivedOrders]);
 
-    // Recalculate price whenever tire size changes
+    // Recalculate price whenever tire size changes (unless manually overridden or personal 0 RUB tariff)
     useEffect(() => {
+        if (isManualPrice) return;
         const sizeToCheck = configMode === 'staggered' 
             ? (rearSize || frontSize) 
             : configMode === 'split2plus2' 
@@ -376,14 +380,20 @@ export const SeasonalSwapModal: React.FC<SeasonalSwapModalProps> = ({
                 setPricePerMonth(PRICE_BY_DIAMETER[diam]);
             }
         }
-    }, [tireSize, configMode, frontSize, rearSize, oldPairSize, newPairSize]);
+    }, [tireSize, configMode, frontSize, rearSize, oldPairSize, newPairSize, isManualPrice]);
 
     // Apply data from a previously stored order
     const applyPastOrder = (pastOrder: Client) => {
         setSelectedPastOrderId(pastOrder.id);
         if (pastOrder['Сезон']) setSeason(pastOrder['Сезон']);
         if (pastOrder['Наличие дисков']) setHasRims(pastOrder['Наличие дисков']);
-        if (pastOrder['Цена за месяц']) setPricePerMonth(pastOrder['Цена за месяц']);
+        if (pastOrder['Цена за месяц'] !== undefined && pastOrder['Цена за месяц'] !== null) {
+            const pastMonthly = Math.max(0, Number(pastOrder['Цена за месяц']) || 0);
+            setPricePerMonth(pastMonthly);
+            if (pastMonthly === 0) {
+                setIsManualPrice(true);
+            }
+        }
         if (pastOrder['Кол-во шин']) setTireCount(pastOrder['Кол-во шин']);
 
         // Check if past order had staggered axle groups
@@ -1696,8 +1706,12 @@ export const SeasonalSwapModal: React.FC<SeasonalSwapModalProps> = ({
                                 </label>
                                 <input
                                     type="number"
+                                    min={0}
                                     value={pricePerMonth}
-                                    onChange={e => setPricePerMonth(Number(e.target.value))}
+                                    onChange={e => {
+                                        setIsManualPrice(true);
+                                        setPricePerMonth(Math.max(0, Number(e.target.value) || 0));
+                                    }}
                                     className="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-xs py-1.5 px-2 text-gray-900 dark:text-white font-bold"
                                 />
                             </div>

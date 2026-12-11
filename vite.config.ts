@@ -91,16 +91,21 @@ function crmApiDevPlugin() {
                   '',
                 hasPostgres,
                 hasPostgresUrl: hasPostgres,
+                hasBotToken: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+                hasAdminChatId: Boolean(process.env.ADMIN_CHAT_ID?.trim()),
               }));
               return;
             }
 
-            if (hasPostgres) {
+            const isTelegramAction = Boolean(
+              parsed &&
+              ['get_bot_status', 'get_webhook_info', 'set_bot_webhook', 'sendMessage'].includes(parsed.action)
+            );
+
+            if (hasPostgres || isTelegramAction) {
               try {
                 const { default: handler } = await import('./api/crm');
-                let parsed = {};
-                try { parsed = JSON.parse(body); } catch (_) {}
-                const mockReq = { method: 'POST', body: parsed };
+                const mockReq = { method: 'POST', body: parsed, headers: req.headers };
                 let responseSent = false;
                 const mockRes = {
                   status(code: number) {
@@ -113,6 +118,11 @@ function crmApiDevPlugin() {
                     res.setHeader('Content-Type', 'application/json');
                     res.end(JSON.stringify(data));
                   },
+                  send(data: any) {
+                    if (responseSent) return;
+                    responseSent = true;
+                    res.end(typeof data === 'string' ? data : JSON.stringify(data));
+                  },
                   end() {
                     if (responseSent) return;
                     responseSent = true;
@@ -122,7 +132,7 @@ function crmApiDevPlugin() {
                 await handler(mockReq, mockRes);
                 return;
               } catch (e: any) {
-                console.warn('[Vite Dev Server] Postgres handler error, falling back:', e?.message);
+                console.warn('[Vite Dev Server] API handler error, falling back:', e?.message);
               }
             }
 
@@ -135,6 +145,83 @@ function crmApiDevPlugin() {
               message: 'POSTGRES_URL is not defined in this environment. Local storage fallback active.'
             }));
           });
+          return;
+        }
+
+        if (url === '/api/bot') {
+          let body = '';
+          req.on('data', (chunk: any) => { body += chunk; });
+          req.on('end', async () => {
+            let parsed: any = {};
+            if (body) {
+              try { parsed = JSON.parse(body); } catch (_) { parsed = body; }
+            }
+            try {
+              const { default: botHandler } = await import('./api/bot');
+              const mockReq = { method: req.method, body: parsed, headers: req.headers };
+              let responseSent = false;
+              const mockRes = {
+                status(code: number) {
+                  res.statusCode = code;
+                  return this;
+                },
+                json(data: any) {
+                  if (responseSent) return;
+                  responseSent = true;
+                  res.setHeader('Content-Type', 'application/json');
+                  res.end(JSON.stringify(data));
+                },
+                send(data: any) {
+                  if (responseSent) return;
+                  responseSent = true;
+                  res.end(typeof data === 'string' ? data : JSON.stringify(data));
+                },
+                end() {
+                  if (responseSent) return;
+                  responseSent = true;
+                  res.end();
+                }
+              };
+              await botHandler(mockReq, mockRes);
+            } catch (e: any) {
+              res.statusCode = 500;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: false, error: e?.message || 'Bot handler error' }));
+            }
+          });
+          return;
+        }
+
+        if (url === '/api/setup') {
+          (async () => {
+            try {
+              const { default: setupHandler } = await import('./api/setup');
+              const mockReq = { method: req.method, headers: req.headers };
+              let responseSent = false;
+              const mockRes = {
+                status(code: number) {
+                  res.statusCode = code;
+                  return this;
+                },
+                json(data: any) {
+                  if (responseSent) return;
+                  responseSent = true;
+                  res.setHeader('Content-Type', 'application/json');
+                  res.end(JSON.stringify(data));
+                },
+                end() {
+                  if (responseSent) return;
+                  responseSent = true;
+                  res.end();
+                }
+              };
+              await setupHandler(mockReq, mockRes);
+            } catch (e: any) {
+              res.statusCode = 500;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ status: 'error', message: e?.message || 'Setup handler error' }));
+            }
+          })();
           return;
         }
 
