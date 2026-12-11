@@ -438,7 +438,7 @@ export default async function handler(req: any, res: any) {
     ];
     const postgresEnvKey = pgKeyCandidates.find((k) => Boolean(process.env[k]?.trim())) || null;
 
-    const requiredTables = ['clients', 'templates', 'settings', 'history', 'chat_messages', 'masters'];
+    const requiredTables = ['clients', 'templates', 'settings', 'history', 'messages', 'masters'];
     let dbConnected = false;
     let dbName = '';
     let dbError = '';

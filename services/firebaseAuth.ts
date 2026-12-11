@@ -3,6 +3,7 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  browserPopupRedirectResolver,
   signOut,
   onAuthStateChanged,
   User,
@@ -23,15 +24,17 @@ const configModules = (
 const fileConfig: Record<string, string> =
   Object.values(configModules)[0]?.default || {};
 
+const cleanEnv = (v: unknown) => String(v || '').trim().replace(/^["']|["']$/g, '');
+
 const firebaseEnv = {
-  apiKey: String(import.meta.env.VITE_FIREBASE_API_KEY || '').trim(),
-  authDomain: String(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim(),
-  projectId: String(import.meta.env.VITE_FIREBASE_PROJECT_ID || '').trim(),
-  storageBucket: String(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '').trim(),
-  messagingSenderId: String(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim(),
-  appId: String(import.meta.env.VITE_FIREBASE_APP_ID || '').trim(),
-  firestoreDatabaseId: String(import.meta.env.VITE_FIREBASE_DATABASE_ID || '').trim(),
-  allowedAdminEmails: String(import.meta.env.VITE_ALLOWED_ADMIN_EMAILS || '').trim(),
+  apiKey: cleanEnv(import.meta.env.VITE_FIREBASE_API_KEY),
+  authDomain: cleanEnv(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN),
+  projectId: cleanEnv(import.meta.env.VITE_FIREBASE_PROJECT_ID),
+  storageBucket: cleanEnv(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET),
+  messagingSenderId: cleanEnv(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID),
+  appId: cleanEnv(import.meta.env.VITE_FIREBASE_APP_ID),
+  firestoreDatabaseId: cleanEnv(import.meta.env.VITE_FIREBASE_DATABASE_ID),
+  allowedAdminEmails: cleanEnv(import.meta.env.VITE_ALLOWED_ADMIN_EMAILS),
 };
 
 const firebaseConfig = {
@@ -162,10 +165,11 @@ export async function signInWithGoogle(): Promise<User> {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   try {
-    const cred = await signInWithPopup(auth, provider);
+    const cred = await signInWithPopup(auth, provider, browserPopupRedirectResolver);
     return cred.user;
   } catch (err: any) {
     const code = err?.code || '';
+    const rawMsg = String(err?.message || '');
     if (code === 'auth/unauthorized-domain') {
       const host = typeof window !== 'undefined' ? window.location.hostname : 'crm.otelshin.ru';
       throw new Error(
@@ -178,7 +182,13 @@ export async function signInWithGoogle(): Promise<User> {
     if (code === 'auth/popup-blocked') {
       throw new Error('Браузер заблокировал всплывающее окно Google. Разрешите всплывающие окна для сайта.');
     }
-    throw new Error(err?.message || 'Не удалось выполнить вход через Google.');
+    if (rawMsg.toLowerCase().includes('requested action is invalid') || code === 'auth/internal-error') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'crm.otelshin.ru';
+      throw new Error(
+        `Ошибка окна авторизации (${firebaseConfig.authDomain}): «The requested action is invalid». Проверьте 3 пункта: 1) В Firebase Authentication → Settings → Authorized domains добавлен «${host}»; 2) В Sign-in method включён провайдер Google; 3) Если в Google Cloud ограничивали API-ключ по сайтам (Referrers), добавьте туда «https://${firebaseConfig.authDomain}/*» и разрешите Identity Toolkit API.`
+      );
+    }
+    throw new Error(rawMsg || 'Не удалось выполнить вход через Google.');
   }
 }
 
