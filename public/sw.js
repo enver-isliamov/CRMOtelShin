@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tire-crm-v4';
+const CACHE_NAME = 'tire-crm-v5';
 const urlsToCache = [
   '/',
   '/index.html',
@@ -38,8 +38,8 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = event.request.url;
 
-  // Do not cache API mutating endpoints or non-GET requests
-  if (event.request.method !== 'GET' || url.includes('/api/crm') || url.includes('/api/messages')) {
+  // Do not cache API endpoints or non-GET requests
+  if (event.request.method !== 'GET' || url.includes('/api/')) {
     return;
   }
 
