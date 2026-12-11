@@ -1,4 +1,12 @@
 import { Pool } from 'pg';
+import crypto from 'crypto';
+
+function escapeHtml(raw: unknown): string {
+    return String(raw ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
 
 let cachedPool: Pool | null = null;
 let tablesEnsured = false;
@@ -9,7 +17,7 @@ function getBotToken(): string | undefined {
 }
 
 function getAdminChatId(): string | undefined {
-    return process.env.ADMIN_CHAT_ID?.trim() || undefined;
+    return process.env.ADMIN_CHAT_ID?.trim() || process.env.TELEGRAM_CHAT_ID?.trim() || undefined;
 }
 
 function getCleanConnectionString(url: string) {
@@ -29,7 +37,9 @@ function getDbPool(): Pool | null {
         process.env.POSTGRES_URL ||
         process.env.POSTGRES_PRISMA_URL ||
         process.env.STOREGE_POSTGRES_URL ||
+        process.env.STOREGE_POSTGRES_PRISMA_URL ||
         process.env.POSTGRES_URL_NON_POOLING ||
+        process.env.STOREGE_POSTGRES_URL_NON_POOLING ||
         process.env.SUPABASE_DB_URL ||
         process.env.DATABASE_URL;
 
@@ -94,6 +104,19 @@ export default async function handler(req: any, res: any) {
     if (!botToken) {
         console.error('[BOT ERROR] TELEGRAM_BOT_TOKEN is not set in environment variables');
         return res.status(500).json({ error: 'TELEGRAM_BOT_TOKEN is not set' });
+    }
+
+    const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+    if (expectedSecret) {
+        const provided = String(req?.headers?.['x-telegram-bot-api-secret-token'] || '');
+        const expectedBuf = Buffer.from(expectedSecret, 'utf8');
+        const providedBuf = Buffer.from(provided, 'utf8');
+        if (
+            expectedBuf.length !== providedBuf.length ||
+            !crypto.timingSafeEqual(expectedBuf, providedBuf)
+        ) {
+            return res.status(401).json({ error: 'Invalid Telegram webhook secret' });
+        }
     }
 
     try {
@@ -194,7 +217,7 @@ async function handleMessage(pool: Pool | null, msg: any) {
         if (adminChatId) {
             await sendTelegram('sendMessage', {
                 chat_id: adminChatId,
-                text: `📩 <b>Новое сообщение от клиента</b>\n\n<b>От:</b> ${client ? client['Имя клиента'] : 'Неизвестный'} (ID: <code>${chatId}</code>)\n<b>Текст:</b> ${text}`,
+                text: `📩 <b>Новое сообщение от клиента</b>\n\n<b>От:</b> ${escapeHtml(client ? client['Имя клиента'] : 'Неизвестный')} (ID: <code>${escapeHtml(chatId)}</code>)\n<b>Текст:</b> ${escapeHtml(text)}`,
                 parse_mode: 'HTML',
             });
         }
@@ -413,7 +436,7 @@ async function handleContactAuth(pool: Pool | null, chatId: string, contact: any
 
         return sendTelegram('sendMessage', {
             chat_id: chatId,
-            text: `❌ Номер <b>${phone}</b> не найден в базе.\n\nПожалуйста, свяжитесь с менеджером: @OtelShinAdmin`,
+            text: `❌ Номер <b>${escapeHtml(phone)}</b> не найден в базе.\n\nПожалуйста, свяжитесь с менеджером: @OtelShinAdmin`,
             parse_mode: 'HTML',
             reply_markup: { remove_keyboard: true },
         });
@@ -438,7 +461,7 @@ async function handleSignupFlow(pool: Pool | null, chatId: string, text: string,
         return sendTelegram('sendMessage', { chat_id: chatId, text: "✅ Принято.\n\nШаг 3/3. Укажите ваш район или адрес для бесплатного вывоза:" });
     }
     if (session.state === 'signup_district') {
-        const report = `🔥 <b>НОВАЯ ЗАЯВКА</b>\n\n<b>Тел:</b> ${session.data.phone}\n<b>Авто:</b> ${session.data.car}\n<b>Адрес:</b> ${text}\n<b>ChatID:</b> <code>${chatId}</code>`;
+        const report = `🔥 <b>НОВАЯ ЗАЯВКА</b>\n\n<b>Тел:</b> ${escapeHtml(session.data.phone)}\n<b>Авто:</b> ${escapeHtml(session.data.car)}\n<b>Адрес:</b> ${escapeHtml(text)}\n<b>ChatID:</b> <code>${escapeHtml(chatId)}</code>`;
 
         const adminChatId = getAdminChatId();
         if (adminChatId) {
@@ -457,7 +480,7 @@ async function handleSignupFlow(pool: Pool | null, chatId: string, text: string,
 
 async function handlePickupRequest(pool: Pool | null, chatId: string, text: string) {
     const client = await findClientByChatId(pool, chatId);
-    const report = `📤 <b>ЗАЯВКА НА ВЫДАЧУ</b>\n\n<b>Клиент:</b> ${client ? client['Имя клиента'] : 'Неизвестный'}\n<b>Когда:</b> ${text}\n<b>ChatID:</b> <code>${chatId}</code>`;
+    const report = `📤 <b>ЗАЯВКА НА ВЫДАЧУ</b>\n\n<b>Клиент:</b> ${escapeHtml(client ? client['Имя клиента'] : 'Неизвестный')}\n<b>Когда:</b> ${escapeHtml(text)}\n<b>ChatID:</b> <code>${escapeHtml(chatId)}</code>`;
 
     const adminChatId = getAdminChatId();
     if (adminChatId) {

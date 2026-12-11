@@ -1,6 +1,7 @@
 import { Pool } from 'pg';
 import crypto from 'crypto';
 import { verifyFirebaseAdminRequest } from '../utils/firebaseServerAuth';
+import { fetchAllowedGoogleSheetCsv } from '../utils/googleSheetUrl';
 
 let cachedPool: Pool | null = null;
 
@@ -24,7 +25,10 @@ function getDbPool() {
     process.env.POSTGRES_URL || 
     process.env.POSTGRES_PRISMA_URL ||
     process.env.STOREGE_POSTGRES_URL || 
+    process.env.STOREGE_POSTGRES_PRISMA_URL ||
     process.env.POSTGRES_URL_NON_POOLING || 
+    process.env.STOREGE_POSTGRES_URL_NON_POOLING ||
+    process.env.SUPABASE_DB_URL ||
     process.env.DATABASE_URL;
 
   if (!rawConnectionString) {
@@ -136,10 +140,12 @@ export default async function handler(req: any, res: any) {
 
   const action = payload.action;
   const PUBLIC_CRM_ACTIONS = new Set(['get_client_by_chatid', 'submit_lead']);
+  let verifiedAdminEmail = '';
 
   if (!PUBLIC_CRM_ACTIONS.has(String(action || ''))) {
     try {
       const admin = await verifyFirebaseAdminRequest(req);
+      verifiedAdminEmail = admin.email;
       if (!payload.user) {
         payload.user = admin.email;
       }
@@ -157,6 +163,10 @@ export default async function handler(req: any, res: any) {
     const rawPhone = String(payload.phone || '').trim().slice(0, 40);
     const rawChatId = String(payload.chatId || '').trim().slice(0, 64);
     const rawUsername = String(payload.username || '').trim().replace(/^@/, '').slice(0, 64);
+    const rawTariff = String(payload.tariff || '').trim().slice(0, 80);
+    const rawCity = String(payload.city || '').trim().slice(0, 80);
+    const rawScale = String(payload.scale || '').trim().slice(0, 80);
+    const rawComment = String(payload.comment || '').trim().slice(0, 500);
 
     if (!rawName || !rawPhone) {
       return res.status(400).json({ status: 'error', message: 'Укажите имя и контактный телефон.' });
@@ -167,11 +177,23 @@ export default async function handler(req: any, res: any) {
 
     const isMiniApp = rawChatId && rawChatId !== 'WEB_SAAS_LANDING';
     const title = isMiniApp ? '🔥 <b>НОВЫЙ ЛИД ИЗ MINI APP</b>' : '🚀 <b>ЗАЯВКА НА ПОДКЛЮЧЕНИЕ OTELSHIN CRM</b>';
-    const adminMsg = `${title}\n\n👤 <b>Имя / Компания:</b> ${escHtml(rawName)}\n📞 <b>Тел:</b> <code>${escHtml(rawPhone)}</code>${
-      rawUsername ? `\n🔗 <b>TG:</b> @${escHtml(rawUsername)}` : ''
-    }${isMiniApp ? `\n🆔 <b>ID:</b> <code>${escHtml(rawChatId)}</code>` : ''}`;
+    const extraLines = [
+      rawTariff ? `💼 <b>Тариф:</b> ${escHtml(rawTariff)}` : '',
+      rawCity ? `📍 <b>Город:</b> ${escHtml(rawCity)}` : '',
+      rawScale ? `📦 <b>Объём:</b> ${escHtml(rawScale)}` : '',
+      rawComment ? `💬 <b>Комментарий:</b> ${escHtml(rawComment)}` : '',
+    ].filter(Boolean).join('\n');
 
-    const adminTarget = process.env.ADMIN_CHAT_ID?.trim() || (/^-?\d+$/.test(rawChatId) ? rawChatId : '');
+    const adminMsg = `${title}\n\n👤 <b>Имя / Компания:</b> ${escHtml(rawName)}\n📞 <b>Тел:</b> <code>${escHtml(rawPhone)}</code>${
+      extraLines ? `\n${extraLines}` : ''
+    }${rawUsername ? `\n🔗 <b>TG:</b> @${escHtml(rawUsername)}` : ''}${
+      isMiniApp ? `\n🆔 <b>ID:</b> <code>${escHtml(rawChatId)}</code>` : ''
+    }`;
+
+    const adminTarget =
+      process.env.ADMIN_CHAT_ID?.trim() ||
+      process.env.TELEGRAM_CHAT_ID?.trim() ||
+      (/^-?\d+$/.test(rawChatId) ? rawChatId : '');
     if (adminTarget && process.env.TELEGRAM_BOT_TOKEN?.trim()) {
       try {
         await crmSendMessage(adminTarget, adminMsg);
@@ -182,12 +204,19 @@ export default async function handler(req: any, res: any) {
 
     try {
       const optionalPool = getDbPool();
+      const leadSummary = [
+        `Лид: ${rawName}, ${rawPhone}`,
+        rawTariff ? `Тариф: ${rawTariff}` : '',
+        rawCity ? `Город: ${rawCity}` : '',
+        rawScale ? `Объём: ${rawScale}` : '',
+        rawComment ? `Комментарий: ${rawComment}` : '',
+      ].filter(Boolean).join(' · ');
       await logHistory(
         optionalPool,
         'LEAD',
         isMiniApp ? 'Mini App' : 'SaaS Landing',
-        isMiniApp ? 'Новая заявка (Mini App)' : 'Новая заявка (SaaS)',
-        `Лид: ${rawName}, ${rawPhone}`
+        isMiniApp ? 'Новая заявка (Mini App)' : `Заявка SaaS (${rawTariff || 'Демо'})`,
+        leadSummary
       );
     } catch {
       // Optional DB logging should not block lead acceptance
@@ -204,12 +233,7 @@ export default async function handler(req: any, res: any) {
     }
 
     try {
-      const resp = await fetch(targetUrl, {
-        redirect: 'follow',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        }
-      });
+      const resp = await fetchAllowedGoogleSheetCsv(targetUrl);
 
       if (!resp.ok) {
         return res.status(200).json({
@@ -247,7 +271,10 @@ export default async function handler(req: any, res: any) {
       process.env.POSTGRES_URL ||
       process.env.POSTGRES_PRISMA_URL ||
       process.env.STOREGE_POSTGRES_URL ||
+      process.env.STOREGE_POSTGRES_PRISMA_URL ||
       process.env.POSTGRES_URL_NON_POOLING ||
+      process.env.STOREGE_POSTGRES_URL_NON_POOLING ||
+      process.env.SUPABASE_DB_URL ||
       process.env.DATABASE_URL
     );
     return res.status(200).json({
@@ -255,6 +282,7 @@ export default async function handler(req: any, res: any) {
       supabaseUrl:
         process.env.VITE_SUPABASE_URL ||
         process.env.SUPABASE_URL ||
+        process.env.STOREGE_SUPABASE_URL ||
         process.env.NEXT_PUBLIC_SUPABASE_URL ||
         '',
       supabaseKey:
@@ -269,7 +297,7 @@ export default async function handler(req: any, res: any) {
       hasPostgres: hasPg,
       hasPostgresUrl: hasPg,
       hasBotToken: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
-      hasAdminChatId: Boolean(process.env.ADMIN_CHAT_ID?.trim())
+      hasAdminChatId: Boolean(process.env.ADMIN_CHAT_ID?.trim() || process.env.TELEGRAM_CHAT_ID?.trim())
     });
   }
 
@@ -340,14 +368,19 @@ export default async function handler(req: any, res: any) {
       });
     }
     try {
+      const webhookPayload: Record<string, any> = {
+        url: webhookUrl,
+        allowed_updates: ['message', 'callback_query'],
+        drop_pending_updates: Boolean(payload?.dropPendingUpdates)
+      };
+      const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+      if (webhookSecret) {
+        webhookPayload.secret_token = webhookSecret;
+      }
       const hookResponse = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url: webhookUrl,
-          allowed_updates: ['message', 'callback_query'],
-          drop_pending_updates: Boolean(payload?.dropPendingUpdates)
-        })
+        body: JSON.stringify(webhookPayload)
       });
       const hookData = await hookResponse.json();
       if (!hookData?.ok) {
@@ -385,6 +418,157 @@ export default async function handler(req: any, res: any) {
     } catch (msgErr: any) {
       return res.status(200).json({ status: 'error', message: msgErr?.message || 'Ошибка отправки в Telegram' });
     }
+  }
+
+  if (action === 'system_self_test') {
+    const pgKeyCandidates = [
+      'POSTGRES_URL',
+      'POSTGRES_PRISMA_URL',
+      'STOREGE_POSTGRES_URL',
+      'STOREGE_POSTGRES_PRISMA_URL',
+      'POSTGRES_URL_NON_POOLING',
+      'STOREGE_POSTGRES_URL_NON_POOLING',
+      'SUPABASE_DB_URL',
+      'DATABASE_URL',
+    ];
+    const postgresEnvKey = pgKeyCandidates.find((k) => Boolean(process.env[k]?.trim())) || null;
+
+    const requiredTables = ['clients', 'templates', 'settings', 'history', 'chat_messages', 'masters'];
+    let dbConnected = false;
+    let dbName = '';
+    let dbError = '';
+    let missingTables: string[] = [...requiredTables];
+    let counts = { activeClients: 0, archiveClients: 0, templates: 0, history: 0 };
+    let cronTimeSetting = '';
+
+    if (postgresEnvKey) {
+      try {
+        const testPool = getDbPool();
+        const dbInfo = await testPool.query('SELECT NOW() as now, current_database() as db');
+        dbConnected = true;
+        dbName = String(dbInfo.rows[0]?.db || '');
+
+        const tablesRes = await testPool.query(
+          `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
+          [requiredTables]
+        );
+        const existingSet = new Set(tablesRes.rows.map((r: any) => String(r.table_name)));
+        missingTables = requiredTables.filter((t) => !existingSet.has(t));
+
+        if (existingSet.has('clients')) {
+          const cRes = await testPool.query(
+            'SELECT COUNT(*) FILTER (WHERE is_archived = FALSE)::int AS active_count, COUNT(*) FILTER (WHERE is_archived = TRUE)::int AS archive_count FROM clients'
+          );
+          counts.activeClients = cRes.rows[0]?.active_count ?? 0;
+          counts.archiveClients = cRes.rows[0]?.archive_count ?? 0;
+        }
+        if (existingSet.has('templates')) {
+          const tRes = await testPool.query('SELECT COUNT(*)::int AS cnt FROM templates');
+          counts.templates = tRes.rows[0]?.cnt ?? 0;
+        }
+        if (existingSet.has('history')) {
+          const hRes = await testPool.query('SELECT COUNT(*)::int AS cnt FROM history');
+          counts.history = hRes.rows[0]?.cnt ?? 0;
+        }
+        if (existingSet.has('settings')) {
+          const sRes = await testPool.query(`SELECT value FROM settings WHERE key = 'cronTime' LIMIT 1`);
+          cronTimeSetting = String(sRes.rows[0]?.value || '').trim();
+        }
+      } catch (err: any) {
+        dbConnected = false;
+        dbError = err?.message || 'Ошибка подключения к PostgreSQL';
+      }
+    } else {
+      dbError = 'Не найдена строка подключения к PostgreSQL (POSTGRES_URL / STOREGE_POSTGRES_URL).';
+    }
+
+    const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
+    const hasWebhookSecret = Boolean(process.env.TELEGRAM_WEBHOOK_SECRET?.trim());
+    const adminChatEnvKey = process.env.ADMIN_CHAT_ID?.trim()
+      ? 'ADMIN_CHAT_ID'
+      : process.env.TELEGRAM_CHAT_ID?.trim()
+      ? 'TELEGRAM_CHAT_ID'
+      : null;
+
+    const expectedWebhookUrl = resolveWebhookUrl(req, payload);
+    let tgValid = false;
+    let tgUsername = '';
+    let tgFirstName = '';
+    let tgWebhookUrl = '';
+    let tgPendingCount = 0;
+    let tgLastError = '';
+    let tgApiError = '';
+
+    if (botToken) {
+      try {
+        const [meRes, infoRes] = await Promise.all([
+          fetch(`https://api.telegram.org/bot${botToken}/getMe`),
+          fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`),
+        ]);
+        const meData = await meRes.json().catch(() => null);
+        const infoData = await infoRes.json().catch(() => null);
+        if (meData?.ok) {
+          tgValid = true;
+          tgUsername = String(meData.result?.username || '');
+          tgFirstName = String(meData.result?.first_name || '');
+          tgWebhookUrl = String(infoData?.result?.url || '');
+          tgPendingCount = Number(infoData?.result?.pending_update_count ?? 0);
+          tgLastError = String(infoData?.result?.last_error_message || '');
+        } else {
+          tgApiError = String(meData?.description || 'Токен отклонён Telegram API');
+        }
+      } catch (e: any) {
+        tgApiError = e?.message || 'Не удалось связаться с api.telegram.org';
+      }
+    }
+
+    return res.status(200).json({
+      status: 'success',
+      checkedAt: new Date().toISOString(),
+      environment: {
+        isVercel: Boolean(process.env.VERCEL),
+        vercelEnv: process.env.VERCEL_ENV || (process.env.VERCEL ? 'production' : 'local-dev'),
+        detectedOrigin: expectedWebhookUrl ? expectedWebhookUrl.replace(/\/api\/bot$/, '') : '',
+      },
+      auth: {
+        adminEmail: verifiedAdminEmail,
+        firebaseProjectId:
+          (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || 'gen-lang-client-0270419717').trim(),
+        hasServerProjectIdEnv: Boolean(process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID),
+        hasAdminAllowlistEnv: Boolean(process.env.ADMIN_EMAILS || process.env.ALLOWED_ADMIN_EMAILS),
+      },
+      database: {
+        postgresEnvKey,
+        connected: dbConnected,
+        dbName,
+        error: dbError,
+        missingTables,
+        tablesReady: dbConnected && missingTables.length === 0,
+        counts,
+        hasSupabaseUrl: Boolean(
+          process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.STOREGE_SUPABASE_URL
+        ),
+        hasSupabaseServiceKey: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY),
+      },
+      telegram: {
+        hasBotToken: Boolean(botToken),
+        tokenValid: tgValid,
+        botUsername: tgUsername,
+        botFirstName: tgFirstName,
+        hasWebhookSecret,
+        adminChatEnvKey,
+        expectedWebhookUrl,
+        webhookUrl: tgWebhookUrl,
+        webhookMatches: Boolean(expectedWebhookUrl && tgWebhookUrl === expectedWebhookUrl),
+        pendingCount: tgPendingCount,
+        lastError: tgLastError,
+        apiError: tgApiError,
+      },
+      cron: {
+        hasCronSecret: Boolean(process.env.CRON_SECRET?.trim()),
+        cronTimeSetting: cronTimeSetting || '5 11 * * *',
+      },
+    });
   }
   
   let pool;

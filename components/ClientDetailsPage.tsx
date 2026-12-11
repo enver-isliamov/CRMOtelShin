@@ -12,6 +12,7 @@ import { SeasonalSwapModal } from './ui/SeasonalSwapModal';
 import { AddServiceModal } from './ui/AddServiceModal';
 import { DebtManagementModal } from './ui/DebtManagementModal';
 import { RussianCarPlateBadge } from './ui/CarPlateBadge';
+import { escapeHtmlText, sanitizeHtmlForEditor } from '../utils/sanitizeHtml';
 import {
     buildLegacyServiceFlags,
     calculateServicesTotal,
@@ -494,11 +495,11 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
                     if ((key === 'Общая сумма' || key === 'Долг' || key === 'Цена за месяц') && typeof value === 'number') {
                          value = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', minimumFractionDigits: 0 }).format(value);
                     }
-                    content = content.replace(new RegExp(`{{${key}}}`, 'g'), String(value || ''));
+                    content = content.replace(new RegExp(`{{${key}}}`, 'g'), escapeHtmlText(value || ''));
                 });
                 const formattedServices = formatServicesPlainText(extractClientServices(client));
-                content = content.replace(/{{Доп\. услуги}}/g, formattedServices);
-                setPreview(content);
+                content = content.replace(/{{Доп\. услуги}}/g, escapeHtmlText(formattedServices));
+                setPreview(sanitizeHtmlForEditor(content));
             }
         }
     }, [selectedTemplateName, templates, client]);
@@ -644,28 +645,28 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
         const receiptHtml = `
 <b>📃 ДЕТАЛИ ЗАКАЗА (ДОГОВОР)</b>
 
-👤 <b>Клиент:</b> ${client['Имя клиента']}
-🚗 <b>Авто:</b> ${client['Номер Авто']}
-📞 <b>Телефон:</b> ${client['Телефон']}
+👤 <b>Клиент:</b> ${escapeHtmlText(client['Имя клиента'])}
+🚗 <b>Авто:</b> ${escapeHtmlText(client['Номер Авто'])}
+📞 <b>Телефон:</b> ${escapeHtmlText(client['Телефон'])}
 
-🔢 <b>Договор №:</b> <code>${client['Договор']}</code>
-📅 <b>Срок хранения:</b> ${client['Срок']} мес.
-(с ${formatDateForDisplay(client['Начало'])} по ${formatDateForDisplay(client['Окончание'])})
+🔢 <b>Договор №:</b> <code>${escapeHtmlText(client['Договор'])}</code>
+📅 <b>Срок хранения:</b> ${escapeHtmlText(client['Срок'])} мес.
+(с ${escapeHtmlText(formatDateForDisplay(client['Начало']))} по ${escapeHtmlText(formatDateForDisplay(client['Окончание']))})
 
 - - - - - - - - - - - - - -
-${tiresText}${servicesSection}${overdueSection}
+${escapeHtmlText(tiresText)}${servicesSection}${overdueSection}
 - - - - - - - - - - - - - -
 
-💰 <b>Сумма заказа:</b> ${formatCurrency(bd.effectiveTotalSum)}
-(Тариф: ${formatCurrency(client['Цена за месяц'])}/мес)
-${bd.totalDebt > 0 ? `❗️ <b>К оплате (Долг):</b> ${formatCurrency(bd.totalDebt)}` : '✅ <b>Оплата:</b> Оплачено 100%'}
+💰 <b>Сумма заказа:</b> ${escapeHtmlText(formatCurrency(bd.effectiveTotalSum))}
+(Тариф: ${escapeHtmlText(formatCurrency(client['Цена за месяц']))}/мес)
+${bd.totalDebt > 0 ? `❗️ <b>К оплате (Долг):</b> ${escapeHtmlText(formatCurrency(bd.totalDebt))}` : '✅ <b>Оплата:</b> Оплачено 100%'}
 
-📍 <b>Склад:</b> ${client['Склад хранения']}
+📍 <b>Склад:</b> ${escapeHtmlText(client['Склад хранения'])}
 
 <i>Приём и хранение осуществляется на условиях публичной оферты otelshin.ru/dogovor</i>
 `.trim().replace(/\n/g, '<br/>');
 
-        setPreview(receiptHtml);
+        setPreview(sanitizeHtmlForEditor(receiptHtml));
         setSelectedTemplateName(''); 
         setMessageTarget('client');
         setMode('message');
@@ -815,7 +816,7 @@ ${bd.totalDebt > 0 ? `❗️ <b>К оплате (Долг):</b> ${formatCurrency
                                         className="p-3 border rounded-lg bg-gray-50 dark:bg-gray-900/60 dark:border-gray-700 min-h-[140px] max-h-[35vh] overflow-y-auto font-mono text-xs whitespace-pre-wrap outline-none text-gray-800 dark:text-gray-200" 
                                         contentEditable
                                         onInput={(e) => setPreview(e.currentTarget.innerText)} 
-                                        dangerouslySetInnerHTML={{ __html: preview }}
+                                        dangerouslySetInnerHTML={{ __html: sanitizeHtmlForEditor(preview) }}
                                     />
                                 </div>
                             </div>

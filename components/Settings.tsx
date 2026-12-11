@@ -9,6 +9,7 @@ import { ToastContainer } from './ui/Toast';
 import { ThemeSwitcher } from './ui/ThemeSwitcher';
 import { CRM_CODE, ROUTER_CODE, BOT_CODE } from '../data/gas-scripts';
 import { SupabaseDiagnostics } from './ui/SupabaseDiagnostics';
+import { SystemSelfTest } from './ui/SystemSelfTest';
 import { authFetch } from '../services/firebaseAuth';
 
 // --- Icons ---
@@ -1016,6 +1017,15 @@ export const Settings: React.FC<SettingsProps> = ({ initialSettings, initialTemp
             ) 
         },
         { 
+            id: 'selftest', 
+            label: 'Автотест', 
+            icon: (
+                <svg className="w-5 h-5" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z" />
+                </svg>
+            ) 
+        },
+        { 
             id: 'templates', 
             label: 'Шаблоны', 
             icon: (
@@ -1045,7 +1055,7 @@ export const Settings: React.FC<SettingsProps> = ({ initialSettings, initialTemp
                 <svg className="w-5 h-5" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor">
                     <path strokeLinecap="round" strokeLinejoin="round" d="M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z" />
                 </svg>
-            )
+            ) 
         }
     ];
 
@@ -1065,6 +1075,7 @@ export const Settings: React.FC<SettingsProps> = ({ initialSettings, initialTemp
       
       <Card>
         {activeTab === 'general' && <GeneralSettingsTab settings={settings} onChange={handleSettingsChange} showToast={addLocalToast} />}
+        {activeTab === 'selftest' && <SystemSelfTest showToast={addLocalToast} />}
         {activeTab === 'templates' && <TemplatesTab templates={templates} setTemplates={setTemplates} showToast={addLocalToast}/>}
         {activeTab === 'migration' && <SyncTab showToast={addLocalToast} />}
         {activeTab === 'logs' && <LogsTab showToast={addLocalToast} />}

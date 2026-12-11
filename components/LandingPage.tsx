@@ -1,7 +1,75 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import heroWarehouseImg from '../src/assets/images/hero_tire_warehouse_1796979737424.jpg';
 import bentoRacksImg from '../src/assets/images/bento_storage_racks_1796979734216.jpg';
 import bentoServiceImg from '../src/assets/images/bento_service_bay_1796979733792.jpg';
+
+type TariffId = 'start' | 'center' | 'enterprise';
+
+interface TariffPlan {
+    id: TariffId;
+    name: string;
+    priceLabel: string;
+    pricePeriod: string;
+    commissionLabel: string;
+    commissionHint: string;
+    capacityHint: string;
+    defaultScale: string;
+    ctaLabel: string;
+    features: string[];
+    featured?: boolean;
+}
+
+const TARIFF_PLANS: TariffPlan[] = [
+    {
+        id: 'start',
+        name: 'Старт',
+        priceLabel: '2 900 ₽',
+        pricePeriod: '/ мес',
+        commissionLabel: '+ 3% от заказов хранения',
+        commissionHint: 'Комиссия с оплаченных договоров хранения',
+        capacityHint: 'До 300 активных комплектов · 1 склад',
+        defaultScale: 'до 300 комплектов',
+        ctaLabel: 'Выбрать Старт',
+        features: [
+            'Учёт клиентов, ячеек и долгов',
+            'Фотофиксация и архив сезонов',
+            'PWA-приложение для телефона',
+        ],
+    },
+    {
+        id: 'center',
+        name: 'Шинный центр',
+        priceLabel: '5 900 ₽',
+        pricePeriod: '/ мес',
+        commissionLabel: '+ 1.5% от заказов хранения',
+        commissionHint: 'Сниженная ставка при объёме от 300 комплектов',
+        capacityHint: 'Без ограничений по базе · до 5 складов',
+        defaultScale: '300–1000 комплектов',
+        ctaLabel: 'Подключить центр',
+        featured: true,
+        features: [
+            'Всё из тарифа «Старт»',
+            'Telegram-бот с личным кабинетом',
+            'Автонапоминания и чат с клиентами',
+        ],
+    },
+    {
+        id: 'enterprise',
+        name: 'Сеть / White-label',
+        priceLabel: 'Индивидуально',
+        pricePeriod: '',
+        commissionLabel: 'от 0.5% или фикс по договору',
+        commissionHint: 'Персональные условия под объём сети',
+        capacityHint: 'Сеть точек · собственный бренд и домен',
+        defaultScale: 'сеть от 1000 комплектов',
+        ctaLabel: 'Обсудить проект',
+        features: [
+            'Отдельный домен и свой бот',
+            'Миграция из 1С / таблиц под ключ',
+            'Доработка интеграций под процессы',
+        ],
+    },
+];
 
 interface LandingPageProps {
     onSignIn: () => Promise<void>;
@@ -72,13 +140,34 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     authError,
     deniedEmail,
 }) => {
+    const [selectedTariffId, setSelectedTariffId] = useState<TariffId>('center');
     const [leadName, setLeadName] = useState('');
     const [leadPhone, setLeadPhone] = useState('');
     const [leadCity, setLeadCity] = useState('');
-    const [leadScale, setLeadScale] = useState('до 300 комплектов');
+    const [leadScale, setLeadScale] = useState('300–1000 комплектов');
+    const [leadComment, setLeadComment] = useState('');
     const [leadSubmitting, setLeadSubmitting] = useState(false);
     const [leadSent, setLeadSent] = useState(false);
+    const [submittedTariffName, setSubmittedTariffName] = useState<string>('');
     const [leadError, setLeadError] = useState<string | null>(null);
+
+    const leadFormRef = useRef<HTMLDivElement>(null);
+    const leadNameInputRef = useRef<HTMLInputElement>(null);
+
+    const activePlan = TARIFF_PLANS.find(p => p.id === selectedTariffId) || TARIFF_PLANS[1];
+
+    const handleSelectTariff = (plan: TariffPlan, scrollToForm: boolean = true) => {
+        setSelectedTariffId(plan.id);
+        setLeadScale(plan.defaultScale);
+        setLeadSent(false);
+        setLeadError(null);
+        if (scrollToForm) {
+            leadFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            setTimeout(() => {
+                leadNameInputRef.current?.focus();
+            }, 350);
+        }
+    };
 
     const handleLeadSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -90,6 +179,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             return;
         }
 
+        const tariffLabel = `${activePlan.name} (${activePlan.priceLabel}${activePlan.pricePeriod ? ` ${activePlan.pricePeriod}` : ''} · ${activePlan.commissionLabel})`;
+
         setLeadSubmitting(true);
         try {
             const resp = await fetch('/api/crm', {
@@ -97,8 +188,12 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     action: 'submit_lead',
-                    name: `${leadName.trim()} (SaaS · ${leadCity.trim() || 'Город не указан'} · ${leadScale})`,
+                    name: leadName.trim(),
                     phone: leadPhone.trim(),
+                    city: leadCity.trim() || 'Не указан',
+                    scale: leadScale,
+                    tariff: tariffLabel,
+                    comment: leadComment.trim(),
                     chatId: 'WEB_SAAS_LANDING',
                 }),
             });
@@ -106,10 +201,12 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             if (!resp.ok || data?.status === 'error') {
                 throw new Error(data?.message || 'Не удалось отправить заявку');
             }
+            setSubmittedTariffName(activePlan.name);
             setLeadSent(true);
             setLeadName('');
             setLeadPhone('');
             setLeadCity('');
+            setLeadComment('');
         } catch (err: any) {
             setLeadError(err?.message || 'Ошибка отправки. Попробуйте ещё раз.');
         } finally {
@@ -542,95 +639,127 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                                 Варианты подключения
                             </p>
                             <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-                                Прозрачные условия для любого объёма склада
+                                Прозрачные условия: подписка + процент с оборота
                             </h2>
+                            <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300">
+                                Небольшие склады платят минимальную фиксацию, а при росте базы снижается ставка с каждого заказа хранения.
+                            </p>
                         </div>
 
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                            <div className="p-6 sm:p-7 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col justify-between space-y-6">
-                                <div className="space-y-3">
-                                    <h3 className="text-lg font-bold text-slate-900 dark:text-white">Старт</h3>
-                                    <p className="text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
-                                        2 900 ₽ <span className="text-sm font-normal text-slate-500">/ мес</span>
-                                    </p>
-                                    <p className="text-xs text-slate-500">До 300 активных комплектов · 1 склад</p>
-                                    <ul className="space-y-2 text-sm text-slate-600 dark:text-slate-300 pt-2">
-                                        <li>Учёт клиентов, ячеек и долгов</li>
-                                        <li>Фотофиксация и архив сезонов</li>
-                                        <li>PWA-приложение для телефона</li>
-                                    </ul>
-                                </div>
-                                <a
-                                    href="#lead-form"
-                                    className="inline-flex justify-center px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-sm font-semibold text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 transition-colors"
-                                >
-                                    Выбрать Старт
-                                </a>
-                            </div>
-
-                            <div className="p-6 sm:p-7 rounded-2xl bg-slate-900 dark:bg-indigo-950/50 text-white border border-slate-900 dark:border-indigo-700 flex flex-col justify-between space-y-6">
-                                <div className="space-y-3">
-                                    <h3 className="text-lg font-bold">Шинный центр</h3>
-                                    <p className="text-2xl font-bold tabular-nums">
-                                        5 900 ₽ <span className="text-sm font-normal text-slate-300">/ мес</span>
-                                    </p>
-                                    <p className="text-xs text-slate-300">Без ограничений по базе · до 5 складов</p>
-                                    <ul className="space-y-2 text-sm text-slate-200 pt-2">
-                                        <li>Всё из тарифа «Старт»</li>
-                                        <li>Telegram-бот с личным кабинетом</li>
-                                        <li>Автонапоминания и чат с клиентами</li>
-                                    </ul>
-                                </div>
-                                <a
-                                    href="#lead-form"
-                                    className="inline-flex justify-center px-4 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold transition-colors"
-                                >
-                                    Подключить центр
-                                </a>
-                            </div>
-
-                            <div className="p-6 sm:p-7 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col justify-between space-y-6">
-                                <div className="space-y-3">
-                                    <h3 className="text-lg font-bold text-slate-900 dark:text-white">Сеть / White-label</h3>
-                                    <p className="text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
-                                        Индивидуально
-                                    </p>
-                                    <p className="text-xs text-slate-500">Сеть точек · собственный бренд</p>
-                                    <ul className="space-y-2 text-sm text-slate-600 dark:text-slate-300 pt-2">
-                                        <li>Отдельный домен и свой бот</li>
-                                        <li>Миграция из 1С / таблиц под ключ</li>
-                                        <li>Доработка интеграций под процессы</li>
-                                    </ul>
-                                </div>
-                                <a
-                                    href="#lead-form"
-                                    className="inline-flex justify-center px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-sm font-semibold text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 transition-colors"
-                                >
-                                    Обсудить проект
-                                </a>
-                            </div>
+                            {TARIFF_PLANS.map(plan => {
+                                const isSelected = selectedTariffId === plan.id;
+                                const isDarkCard = Boolean(plan.featured);
+                                return (
+                                    <div
+                                        key={plan.id}
+                                        className={`p-6 sm:p-7 rounded-2xl flex flex-col justify-between space-y-6 transition-all ${
+                                            isDarkCard
+                                                ? `bg-slate-900 dark:bg-indigo-950/60 text-white border-2 ${
+                                                      isSelected
+                                                          ? 'border-indigo-400 ring-2 ring-indigo-500/25'
+                                                          : 'border-slate-900 dark:border-indigo-800'
+                                                  }`
+                                                : `bg-slate-50 dark:bg-slate-900 border-2 ${
+                                                      isSelected
+                                                          ? 'border-indigo-600 dark:border-indigo-500 ring-2 ring-indigo-500/20'
+                                                          : 'border-slate-200 dark:border-slate-800'
+                                                  }`
+                                        }`}
+                                    >
+                                        <div className="space-y-3">
+                                            <div className="flex items-center justify-between gap-2">
+                                                <h3 className={`text-lg font-bold ${isDarkCard ? 'text-white' : 'text-slate-900 dark:text-white'}`}>
+                                                    {plan.name}
+                                                </h3>
+                                                {isSelected && (
+                                                    <span className={`text-[11px] font-semibold uppercase tracking-wider ${isDarkCard ? 'text-indigo-300' : 'text-indigo-600 dark:text-indigo-400'}`}>
+                                                        Выбран
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <div>
+                                                <p className={`text-2xl font-bold tabular-nums ${isDarkCard ? 'text-white' : 'text-slate-900 dark:text-white'}`}>
+                                                    {plan.priceLabel}{' '}
+                                                    {plan.pricePeriod && (
+                                                        <span className={`text-sm font-normal ${isDarkCard ? 'text-slate-300' : 'text-slate-500'}`}>
+                                                            {plan.pricePeriod}
+                                                        </span>
+                                                    )}
+                                                </p>
+                                                <p className={`mt-1 text-xs font-semibold tabular-nums ${isDarkCard ? 'text-indigo-300' : 'text-indigo-600 dark:text-indigo-400'}`}>
+                                                    {plan.commissionLabel}
+                                                </p>
+                                            </div>
+                                            <p className={`text-xs ${isDarkCard ? 'text-slate-300' : 'text-slate-500'}`}>
+                                                {plan.capacityHint}
+                                            </p>
+                                            <ul className={`space-y-2 text-sm pt-2 ${isDarkCard ? 'text-slate-200' : 'text-slate-600 dark:text-slate-300'}`}>
+                                                {plan.features.map(feat => (
+                                                    <li key={feat}>{feat}</li>
+                                                ))}
+                                            </ul>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleSelectTariff(plan, true)}
+                                            className={`inline-flex justify-center px-4 py-2.5 rounded-lg text-sm font-semibold transition-colors ${
+                                                isDarkCard
+                                                    ? 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                                                    : isSelected
+                                                    ? 'bg-slate-900 dark:bg-indigo-600 text-white hover:bg-slate-800 dark:hover:bg-indigo-500'
+                                                    : 'border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800'
+                                            }`}
+                                        >
+                                            {plan.ctaLabel}
+                                        </button>
+                                    </div>
+                                );
+                            })}
                         </div>
 
                         {/* Interactive Lead Form */}
                         <div
                             id="lead-form"
+                            ref={leadFormRef}
                             className="p-6 sm:p-10 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start"
                         >
-                            <div className="lg:col-span-5 space-y-3">
+                            <div className="lg:col-span-5 space-y-4">
                                 <h3 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">
-                                    Запросить демо и запуск для своего склада
+                                    Заявка на подключение: {activePlan.name}
                                 </h3>
                                 <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                                    Оставьте контакты — покажем систему на примере реального склада, рассчитаем запуск
-                                    и поможем перенести базу клиентов без остановки работы приёмки.
+                                    Оставьте контакты — покажем систему на примере реального склада, настроим вашу базу в облаке и поможем с запуском без остановки приёмки.
                                 </p>
+
+                                <div className="p-4 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+                                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                                        <span>Выбранный тариф</span>
+                                        <span className="font-semibold text-slate-900 dark:text-white">{activePlan.name}</span>
+                                    </div>
+                                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                                        <span>Подписка</span>
+                                        <span className="font-semibold text-slate-900 dark:text-white tabular-nums">
+                                            {activePlan.priceLabel}{activePlan.pricePeriod ? ` ${activePlan.pricePeriod}` : ''}
+                                        </span>
+                                    </div>
+                                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                                        <span>Процент с клиентов</span>
+                                        <span className="font-semibold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                                            {activePlan.commissionLabel}
+                                        </span>
+                                    </div>
+                                    <p className="pt-1 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500">
+                                        {activePlan.commissionHint}
+                                    </p>
+                                </div>
                             </div>
 
                             <div className="lg:col-span-7">
                                 {leadSent ? (
                                     <div className="p-6 rounded-xl bg-white dark:bg-slate-950 border border-emerald-200 dark:border-emerald-900 space-y-2">
                                         <p className="text-base font-bold text-emerald-700 dark:text-emerald-400">
-                                            Заявка отправлена
+                                            Заявка по тарифу «{submittedTariffName || activePlan.name}» отправлена
                                         </p>
                                         <p className="text-sm text-slate-600 dark:text-slate-300">
                                             Мы получили ваши контакты и свяжемся с вами в ближайшее время для демонстрации и настройки подключения.
@@ -640,16 +769,41 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                                             onClick={() => setLeadSent(false)}
                                             className="mt-2 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
                                         >
-                                            Отправить ещё одну заявку
+                                            Выбрать другой тариф или отправить ещё заявку
                                         </button>
                                     </div>
                                 ) : (
                                     <form onSubmit={handleLeadSubmit} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                        <div className="sm:col-span-2">
+                                            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                                                Тариф подключения
+                                            </label>
+                                            <div className="grid grid-cols-3 gap-2">
+                                                {TARIFF_PLANS.map(plan => {
+                                                    const active = selectedTariffId === plan.id;
+                                                    return (
+                                                        <button
+                                                            key={plan.id}
+                                                            type="button"
+                                                            onClick={() => handleSelectTariff(plan, false)}
+                                                            className={`px-3 py-2 rounded-lg text-xs font-semibold border transition-colors text-center ${
+                                                                active
+                                                                    ? 'bg-indigo-600 border-indigo-600 text-white'
+                                                                    : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                                            }`}
+                                                        >
+                                                            {plan.name}
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
                                         <div>
                                             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                                                 Имя или название центра
                                             </label>
                                             <input
+                                                ref={leadNameInputRef}
                                                 type="text"
                                                 required
                                                 value={leadName}
@@ -692,10 +846,27 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                                                 onChange={e => setLeadScale(e.target.value)}
                                                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
                                             >
-                                                <option value="до 300 комплектов">До 300 комплектов</option>
-                                                <option value="300–1000 комплектов">300–1000 комплектов</option>
-                                                <option value="сеть от 1000 комплектов">Сеть от 1000 комплектов</option>
+                                                <option value="до 300 комплектов">До 300 комплектов (Старт · +3%)</option>
+                                                <option value="300–1000 комплектов">300–1000 комплектов (Шинный центр · +1.5%)</option>
+                                                <option value="сеть от 1000 комплектов">Сеть от 1000 комплектов (White-label · от 0.5%)</option>
                                             </select>
+                                        </div>
+
+                                        <div className="sm:col-span-2">
+                                            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                                                Комментарий или задача (необязательно)
+                                            </label>
+                                            <input
+                                                type="text"
+                                                value={leadComment}
+                                                onChange={e => setLeadComment(e.target.value)}
+                                                placeholder={
+                                                    selectedTariffId === 'enterprise'
+                                                        ? 'Количество точек, свой домен, перенос из 1С или таблиц...'
+                                                        : 'Удобное время для связи или вопросы по подключению'
+                                                }
+                                                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                                            />
                                         </div>
 
                                         {leadError && (
@@ -710,7 +881,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                                                 disabled={leadSubmitting}
                                                 className="px-6 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors disabled:opacity-60 whitespace-nowrap"
                                             >
-                                                {leadSubmitting ? 'Отправка...' : 'Отправить заявку на подключение'}
+                                                {leadSubmitting ? 'Отправка...' : `${activePlan.ctaLabel} →`}
                                             </button>
                                             <span className="text-xs text-slate-500">
                                                 Ответим в Telegram или по телефону в течение дня

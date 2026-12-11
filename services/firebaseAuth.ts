@@ -14,11 +14,36 @@ import {
   setDoc,
   serverTimestamp,
 } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
+const configModules = (
+  typeof import.meta !== 'undefined' && typeof (import.meta as any).glob === 'function'
+    ? (import.meta as any).glob('../firebase-applet-config.json', { eager: true })
+    : {}
+) as Record<string, { default?: Record<string, string> }>;
 
-const app = initializeApp(firebaseConfig);
-export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const fileConfig: Record<string, string> =
+  Object.values(configModules)[0]?.default || {};
+
+const envObj: Record<string, any> =
+  typeof import.meta !== 'undefined' && (import.meta as any).env
+    ? (import.meta as any).env
+    : {};
+
+const firebaseConfig = {
+  apiKey: String(envObj.VITE_FIREBASE_API_KEY || fileConfig.apiKey || '').trim(),
+  authDomain: String(envObj.VITE_FIREBASE_AUTH_DOMAIN || fileConfig.authDomain || '').trim(),
+  projectId: String(envObj.VITE_FIREBASE_PROJECT_ID || fileConfig.projectId || '').trim(),
+  storageBucket: String(envObj.VITE_FIREBASE_STORAGE_BUCKET || fileConfig.storageBucket || '').trim(),
+  messagingSenderId: String(envObj.VITE_FIREBASE_MESSAGING_SENDER_ID || fileConfig.messagingSenderId || '').trim(),
+  appId: String(envObj.VITE_FIREBASE_APP_ID || fileConfig.appId || '').trim(),
+  firestoreDatabaseId: String(envObj.VITE_FIREBASE_DATABASE_ID || fileConfig.firestoreDatabaseId || '(default)').trim(),
+};
+
+const hasFirebaseConfig = Boolean(firebaseConfig.apiKey && firebaseConfig.projectId);
+const app = hasFirebaseConfig ? initializeApp(firebaseConfig) : null;
+export const auth: ReturnType<typeof getAuth> = app ? getAuth(app) : ({ currentUser: null } as any);
+export const db: ReturnType<typeof getFirestore> | null = app
+  ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
+  : null;
 
 const DEFAULT_ALLOWED_EMAILS = ['enverphoto@gmail.com'];
 
@@ -92,6 +117,7 @@ export function handleFirestoreError(
 }
 
 export async function testFirestoreConnection(): Promise<void> {
+  if (!db) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -102,7 +128,7 @@ export async function testFirestoreConnection(): Promise<void> {
 }
 
 export async function syncUserProfile(user: User): Promise<void> {
-  if (!user || !user.uid || !user.email || !user.emailVerified) return;
+  if (!db || !user || !user.uid || !user.email || !user.emailVerified) return;
   const path = `users/${user.uid}`;
   try {
     const role = isAuthorizedOwner(user) ? 'admin' : 'viewer';
@@ -125,6 +151,11 @@ export async function syncUserProfile(user: User): Promise<void> {
 }
 
 export async function signInWithGoogle(): Promise<User> {
+  if (!hasFirebaseConfig || !app) {
+    throw new Error(
+      'Не настроены переменные Firebase (VITE_FIREBASE_API_KEY, VITE_FIREBASE_PROJECT_ID). Добавьте их в Environment Variables на Vercel и выполните Redeploy.'
+    );
+  }
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   try {
@@ -149,14 +180,20 @@ export async function signInWithGoogle(): Promise<User> {
 }
 
 export async function signOutUser(): Promise<void> {
+  if (!app) return;
   await signOut(auth);
 }
 
 export function subscribeAuthState(callback: (user: User | null) => void) {
+  if (!app) {
+    callback(null);
+    return () => {};
+  }
   return onAuthStateChanged(auth, callback);
 }
 
 export async function getAuthToken(forceRefresh = false): Promise<string | null> {
+  if (!app) return null;
   const current = auth.currentUser;
   if (!current) return null;
   try {
@@ -173,4 +210,75 @@ export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}
     headers.set('Authorization', `Bearer ${token}`);
   }
   return fetch(input, { ...init, headers });
+}
+
+export interface FirebaseEnvFieldDiagnostic {
+  envName: string;
+  label: string;
+  isPresent: boolean;
+  source: 'env' | 'json' | 'missing';
+}
+
+export interface FirebaseClientDiagnostics {
+  hasFirebaseConfig: boolean;
+  projectId: string;
+  authDomain: string;
+  firestoreDatabaseId: string;
+  currentUserEmail: string | null;
+  currentUserVerified: boolean;
+  isAuthorizedOwner: boolean;
+  fields: FirebaseEnvFieldDiagnostic[];
+}
+
+export function getFirebaseClientDiagnostics(): FirebaseClientDiagnostics {
+  const fieldDefs: Array<{ key: keyof typeof firebaseConfig; envName: string; label: string }> = [
+    { key: 'apiKey', envName: 'VITE_FIREBASE_API_KEY', label: 'API Key' },
+    { key: 'authDomain', envName: 'VITE_FIREBASE_AUTH_DOMAIN', label: 'Auth Domain' },
+    { key: 'projectId', envName: 'VITE_FIREBASE_PROJECT_ID', label: 'Project ID' },
+    { key: 'storageBucket', envName: 'VITE_FIREBASE_STORAGE_BUCKET', label: 'Storage Bucket' },
+    { key: 'messagingSenderId', envName: 'VITE_FIREBASE_MESSAGING_SENDER_ID', label: 'Messaging Sender ID' },
+    { key: 'appId', envName: 'VITE_FIREBASE_APP_ID', label: 'App ID' },
+    { key: 'firestoreDatabaseId', envName: 'VITE_FIREBASE_DATABASE_ID', label: 'Firestore Database ID' },
+  ];
+
+  const fields: FirebaseEnvFieldDiagnostic[] = fieldDefs.map(({ key, envName, label }) => {
+    const fromEnv = Boolean(String(envObj[envName] || '').trim());
+    const fromJson = Boolean(String(fileConfig[key] || '').trim());
+    const source: 'env' | 'json' | 'missing' = fromEnv ? 'env' : fromJson ? 'json' : 'missing';
+    return {
+      envName,
+      label,
+      isPresent: fromEnv || fromJson,
+      source,
+    };
+  });
+
+  const user = auth?.currentUser || null;
+  return {
+    hasFirebaseConfig,
+    projectId: firebaseConfig.projectId,
+    authDomain: firebaseConfig.authDomain,
+    firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
+    currentUserEmail: user?.email || null,
+    currentUserVerified: Boolean(user?.emailVerified),
+    isAuthorizedOwner: isAuthorizedOwner(user),
+    fields,
+  };
+}
+
+export async function probeFirestoreLive(): Promise<{ ok: boolean; message: string }> {
+  if (!db) {
+    return { ok: false, message: 'Firestore клиент не инициализирован (проверьте VITE_FIREBASE_*).' };
+  }
+  const user = auth?.currentUser;
+  if (!user) {
+    return { ok: false, message: 'Нет активной сессии Google для проверки Firestore.' };
+  }
+  try {
+    await getDocFromServer(doc(db, 'users', user.uid));
+    return { ok: true, message: `Firestore отвечает (${firebaseConfig.firestoreDatabaseId}).` };
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    return { ok: false, message: `Ошибка Firestore: ${msg}` };
+  }
 }

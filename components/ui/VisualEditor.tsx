@@ -1,5 +1,6 @@
 
 import React, { useRef, useEffect, useState } from 'react';
+import { escapeHtmlText, sanitizeHtmlForEditor } from '../../utils/sanitizeHtml';
 
 interface VisualEditorProps {
     value: string;
@@ -34,8 +35,9 @@ export const VisualEditor: React.FC<VisualEditorProps> = ({ value, onChange, pla
     const lastSelection = useRef<Range | null>(null);
 
     useEffect(() => {
-        if (editorRef.current && editorRef.current.innerHTML !== value) {
-            editorRef.current.innerHTML = value;
+        const cleanValue = sanitizeHtmlForEditor(value);
+        if (editorRef.current && editorRef.current.innerHTML !== cleanValue) {
+            editorRef.current.innerHTML = cleanValue;
         }
     }, [value]);
     
@@ -71,7 +73,7 @@ export const VisualEditor: React.FC<VisualEditorProps> = ({ value, onChange, pla
     const insertPlaceholder = (placeholder: string) => {
         restoreSelection();
         // Use insertHTML to wrap with a tag, making it a single entity for deletion
-        execCmd('insertHTML', `<span style="color: #4f46e5; font-weight: bold; background-color: #eef2ff; padding: 2px 4px; border-radius: 4px;">${placeholder}</span>&nbsp;`);
+        execCmd('insertHTML', `<span style="color: #4f46e5; font-weight: bold; background-color: #eef2ff; padding: 2px 4px; border-radius: 4px;">${escapeHtmlText(placeholder)}</span>&nbsp;`);
     };
 
     const formatBlock = (tag: string) => {

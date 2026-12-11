@@ -1,4 +1,5 @@
 import { Pool } from 'pg';
+import { verifyCronOrAdminRequest } from '../utils/firebaseServerAuth';
 
 let cachedPool: Pool | null = null;
 
@@ -18,8 +19,11 @@ function getDbPool() {
   
   const rawConnectionString = 
     process.env.POSTGRES_URL || 
+    process.env.POSTGRES_PRISMA_URL ||
     process.env.STOREGE_POSTGRES_URL || 
+    process.env.STOREGE_POSTGRES_PRISMA_URL ||
     process.env.POSTGRES_URL_NON_POOLING || 
+    process.env.SUPABASE_DB_URL ||
     process.env.DATABASE_URL;
 
   if (!rawConnectionString) {
@@ -63,9 +67,9 @@ async function sendTelegramMessage(chatId: string, text: string) {
 }
 
 export default async function handler(req: any, res: any) {
-  // Проверка секрета (рекомендуется Vercel для Cron Jobs)
-  const authHeader = req.headers.authorization;
-  if (process.env.CRON_SECRET && authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+  try {
+    await verifyCronOrAdminRequest(req);
+  } catch {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 

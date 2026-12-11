@@ -12,6 +12,13 @@ interface CertCache {
 let certCache: CertCache | null = null;
 
 function getFirebaseProjectId(): string {
+  const envProjectId = (
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.VITE_FIREBASE_PROJECT_ID ||
+    ''
+  ).trim();
+  if (envProjectId) return envProjectId;
+
   try {
     const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(configPath)) {
@@ -19,7 +26,7 @@ function getFirebaseProjectId(): string {
       if (parsed?.projectId) return String(parsed.projectId);
     }
   } catch {}
-  return process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0270419717';
+  return 'gen-lang-client-0270419717';
 }
 
 export function getAllowedServerEmails(): string[] {
@@ -164,3 +171,24 @@ function verifyTokenWithCert(
     emailVerified,
   };
 }
+
+export async function verifyCronOrAdminRequest(req: any): Promise<void> {
+  const cronSecret = process.env.CRON_SECRET?.trim();
+  const authHeader = String(req?.headers?.authorization || req?.headers?.Authorization || '');
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  const bearer = match?.[1]?.trim() || '';
+
+  if (cronSecret && bearer) {
+    const expectedBuf = Buffer.from(cronSecret, 'utf8');
+    const actualBuf = Buffer.from(bearer, 'utf8');
+    if (
+      expectedBuf.length === actualBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, actualBuf)
+    ) {
+      return;
+    }
+  }
+
+  await verifyFirebaseAdminRequest(req);
+}
+

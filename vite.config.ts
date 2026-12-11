@@ -44,12 +44,8 @@ function crmApiDevPlugin() {
             // Google Sheets CSV proxy does not require Postgres
             if (parsed && parsed.action === 'fetch_google_sheet_csv' && parsed.url) {
               try {
-                const resp = await fetch(parsed.url, {
-                  redirect: 'follow',
-                  headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-                  }
-                });
+                const { fetchAllowedGoogleSheetCsv } = await import('./utils/googleSheetUrl');
+                const resp = await fetchAllowedGoogleSheetCsv(String(parsed.url));
                 if (!resp.ok) {
                   res.statusCode = 200;
                   res.setHeader('Content-Type', 'application/json');
@@ -92,7 +88,10 @@ function crmApiDevPlugin() {
               process.env.POSTGRES_URL || 
               process.env.POSTGRES_PRISMA_URL ||
               process.env.STOREGE_POSTGRES_URL || 
+              process.env.STOREGE_POSTGRES_PRISMA_URL ||
               process.env.POSTGRES_URL_NON_POOLING || 
+              process.env.STOREGE_POSTGRES_URL_NON_POOLING ||
+              process.env.SUPABASE_DB_URL ||
               process.env.DATABASE_URL
             );
 
@@ -104,6 +103,7 @@ function crmApiDevPlugin() {
                 supabaseUrl:
                   process.env.VITE_SUPABASE_URL ||
                   process.env.SUPABASE_URL ||
+                  process.env.STOREGE_SUPABASE_URL ||
                   process.env.NEXT_PUBLIC_SUPABASE_URL ||
                   '',
                 supabaseKey:
@@ -118,17 +118,17 @@ function crmApiDevPlugin() {
                 hasPostgres,
                 hasPostgresUrl: hasPostgres,
                 hasBotToken: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
-                hasAdminChatId: Boolean(process.env.ADMIN_CHAT_ID?.trim()),
+                hasAdminChatId: Boolean(process.env.ADMIN_CHAT_ID?.trim() || process.env.TELEGRAM_CHAT_ID?.trim()),
               }));
               return;
             }
 
-            const isTelegramAction = Boolean(
+            const isNoDbRequiredAction = Boolean(
               parsed &&
-              ['get_bot_status', 'get_webhook_info', 'set_bot_webhook', 'sendMessage'].includes(parsed.action)
+              ['get_bot_status', 'get_webhook_info', 'set_bot_webhook', 'sendMessage', 'system_self_test'].includes(parsed.action)
             );
 
-            if (hasPostgres || isTelegramAction) {
+            if (hasPostgres || isNoDbRequiredAction) {
               try {
                 const { default: handler } = await import('./api/crm');
                 const mockReq = { method: 'POST', body: parsed, headers: req.headers };
@@ -274,9 +274,20 @@ function crmApiDevPlugin() {
         }
 
         if (url === '/api/ping') {
-          res.statusCode = 200;
-          res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ status: 'ok', uptime: process.uptime() }));
+          (async () => {
+            try {
+              const { verifyCronOrAdminRequest } = await import('./utils/firebaseServerAuth');
+              await verifyCronOrAdminRequest({ headers: req.headers });
+            } catch {
+              res.statusCode = 401;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: 'Unauthorized' }));
+              return;
+            }
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ status: 'success', uptime: process.uptime() }));
+          })();
           return;
         }
 
