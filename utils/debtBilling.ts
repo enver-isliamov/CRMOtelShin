@@ -430,14 +430,22 @@ export function formatOverduePeriod(charge: OverdueChargeItem): string {
 }
 
 /**
- * Builds a clean Telegram deep link or CRM chat route for a client.
+ * Builds a Telegram deep link for a client, prioritizing Chat ID over phone number:
+ *  - @username -> https://t.me/<username>
+ *  - numeric Chat ID -> tg://user?id=<chatId>
+ *  - fallback (no Chat ID) -> https://t.me/+<phone>
  */
 export function getTelegramExternalUrl(client?: Partial<Client> | null): string | null {
   if (!client) return null;
   const chatId = String(client['Chat ID'] || '').trim();
-  if (chatId && !/^\d+$/.test(chatId)) {
-    const cleanUser = chatId.replace(/^@/, '');
-    if (cleanUser) return `https://t.me/${cleanUser}`;
+  if (chatId && chatId !== '0') {
+    if (/^\d+$/.test(chatId)) {
+      return `tg://user?id=${chatId}`;
+    }
+    const cleanUser = chatId.replace(/^@/, '').trim();
+    if (cleanUser && /^[a-zA-Z0-9_]{3,64}$/.test(cleanUser)) {
+      return `https://t.me/${cleanUser}`;
+    }
   }
   const digits = String(client['Телефон'] || '').replace(/\D/g, '');
   if (digits.length >= 10) {

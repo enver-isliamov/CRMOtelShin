@@ -1414,10 +1414,14 @@ ${bd.totalDebt > 0 ? `❗️ <b>К оплате (Долг):</b> ${escapeHtmlText
                                                     {telegramExternalUrl && (
                                                         <a
                                                             href={telegramExternalUrl}
-                                                            target="_blank"
-                                                            rel="noopener noreferrer"
+                                                            target={telegramExternalUrl.startsWith('tg://') ? undefined : '_blank'}
+                                                            rel={telegramExternalUrl.startsWith('tg://') ? undefined : 'noopener noreferrer'}
                                                             className="p-0.5 rounded text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0"
-                                                            title="Открыть напрямую в приложении Telegram"
+                                                            title={
+                                                                telegramExternalUrl.startsWith('tg://')
+                                                                    ? `Открыть напрямую в Telegram по Chat ID (${client['Chat ID']})`
+                                                                    : 'Открыть напрямую в приложении Telegram'
+                                                            }
                                                             aria-label="Открыть в Telegram"
                                                         >
                                                             <ArrowTopRightOnSquareIcon className="w-3.5 h-3.5" />

@@ -490,10 +490,14 @@ export function Chat({ clients }: ChatProps) {
                                 {telegramExternalUrl && (
                                     <a
                                         href={telegramExternalUrl}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
+                                        target={telegramExternalUrl.startsWith('tg://') ? undefined : '_blank'}
+                                        rel={telegramExternalUrl.startsWith('tg://') ? undefined : 'noopener noreferrer'}
                                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
-                                        title="Открыть чат напрямую в Telegram"
+                                        title={
+                                            telegramExternalUrl.startsWith('tg://')
+                                                ? `Открыть в Telegram по Chat ID (${activeClient?.['Chat ID']})`
+                                                : 'Открыть чат напрямую в Telegram'
+                                        }
                                     >
                                         <span>Telegram</span>
                                         <ArrowTopRightOnSquareIcon className="w-3.5 h-3.5" />

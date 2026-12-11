@@ -3,6 +3,7 @@ import { Client, MessageTemplate, checkStorageExpiry, formatDateForDisplay } fro
 import { api } from '../../services/api';
 import { normalizePhone, extractPhones } from '../../utils/clientGrouping';
 import { extractClientServices, formatServicesPlainText } from '../../utils/additionalServices';
+import { getTelegramExternalUrl } from '../../utils/debtBilling';
 
 export type MessengerType = 'telegram_bot' | 'whatsapp' | 'telegram_direct' | 'sms';
 
@@ -143,6 +144,8 @@ export const BulkMessageModal: React.FC<BulkMessageModalProps> = ({
       return `https://wa.me/${waNumber}?text=${encodedText}`;
     }
     if (messenger === 'telegram_direct') {
+      const preferredUrl = getTelegramExternalUrl(client);
+      if (preferredUrl) return preferredUrl;
       const tgNumber = rawPhone.length === 10 ? `+7${rawPhone}` : `+${rawPhone}`;
       return `https://t.me/${tgNumber}`;
     }
