@@ -284,14 +284,19 @@ export default async function handler(req: any, res: any) {
         process.env.SUPABASE_URL ||
         process.env.STOREGE_SUPABASE_URL ||
         process.env.NEXT_PUBLIC_SUPABASE_URL ||
+        process.env.NEXT_PUBLIC_STOREGE_SUPABASE_URL ||
         '',
       supabaseKey:
         process.env.VITE_SUPABASE_ANON_KEY ||
         process.env.SUPABASE_ANON_KEY ||
+        process.env.STOREGE_SUPABASE_ANON_KEY ||
         process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+        process.env.NEXT_PUBLIC_STOREGE_SUPABASE_ANON_KEY ||
         process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
         process.env.SUPABASE_PUBLISHABLE_KEY ||
+        process.env.STOREGE_SUPABASE_PUBLISHABLE_KEY ||
         process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+        process.env.NEXT_PUBLIC_STOREGE_SUPABASE_PUBLISHABLE_KEY ||
         process.env.SUPABASE_KEY ||
         '',
       hasPostgres: hasPg,
@@ -546,9 +551,14 @@ export default async function handler(req: any, res: any) {
         tablesReady: dbConnected && missingTables.length === 0,
         counts,
         hasSupabaseUrl: Boolean(
-          process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.STOREGE_SUPABASE_URL
+          process.env.SUPABASE_URL ||
+            process.env.VITE_SUPABASE_URL ||
+            process.env.STOREGE_SUPABASE_URL ||
+            process.env.NEXT_PUBLIC_STOREGE_SUPABASE_URL
         ),
-        hasSupabaseServiceKey: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY),
+        hasSupabaseServiceKey: Boolean(
+          process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.STOREGE_SUPABASE_SERVICE_ROLE_KEY
+        ),
       },
       telegram: {
         hasBotToken: Boolean(botToken),

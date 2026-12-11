@@ -105,14 +105,19 @@ function crmApiDevPlugin() {
                   process.env.SUPABASE_URL ||
                   process.env.STOREGE_SUPABASE_URL ||
                   process.env.NEXT_PUBLIC_SUPABASE_URL ||
+                  process.env.NEXT_PUBLIC_STOREGE_SUPABASE_URL ||
                   '',
                 supabaseKey:
                   process.env.VITE_SUPABASE_ANON_KEY ||
                   process.env.SUPABASE_ANON_KEY ||
+                  process.env.STOREGE_SUPABASE_ANON_KEY ||
                   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+                  process.env.NEXT_PUBLIC_STOREGE_SUPABASE_ANON_KEY ||
                   process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
                   process.env.SUPABASE_PUBLISHABLE_KEY ||
+                  process.env.STOREGE_SUPABASE_PUBLISHABLE_KEY ||
                   process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+                  process.env.NEXT_PUBLIC_STOREGE_SUPABASE_PUBLISHABLE_KEY ||
                   process.env.SUPABASE_KEY ||
                   '',
                 hasPostgres,
