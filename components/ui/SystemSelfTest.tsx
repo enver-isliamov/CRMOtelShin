@@ -57,6 +57,7 @@ interface ServerSelfTestPayload {
   telegram?: {
     hasBotToken: boolean;
     tokenValid: boolean;
+    botId?: string;
     botUsername: string;
     botFirstName: string;
     hasWebhookSecret: boolean;
@@ -372,8 +373,19 @@ export const SystemSelfTest: React.FC<{
           'Проверьте в @BotFather актуальный API Token (не скопирован ли с лишним пробелом или не перевыпущен ли).',
           'Обновите TELEGRAM_BOT_TOKEN в Vercel и сделайте Redeploy.'
         );
+      } else if (String(tg.botId || '') === '7736209408') {
+        tgStatus = 'error';
+        tgSummary = `В CRM вставлен клиентский бот сайта Otelshin.ru (@${tg.botUsername || '?'}, ID 7736209408) вместо служебного бота CRM`;
+        tgDetails.push(`Бот в TELEGRAM_BOT_TOKEN: @${tg.botUsername || '?'} (ID 7736209408 — бот сайта otelshin.ru)`);
+        tgDetails.push(`Текущий Webhook: ${tg.webhookUrl || 'не привязан'}`);
+        tgDetails.push('Webhook сайта: https://www.otelshin.ru/api/telegram-webhook');
+        tgFixSteps.push(
+          'В разделе «Опции → Основные → Telegram Бот и Webhook» нажмите «Вернуть бота на www.otelshin.ru».',
+          'Откройте Vercel проекта crm-otel-shin → Environment Variables и замените TELEGRAM_BOT_TOKEN на токен отдельного служебного бота CRM.',
+          'Сделайте Redeploy на Vercel и привяжите служебного бота к https://crm.otelshin.ru/api/bot.'
+        );
       } else {
-        tgDetails.push(`Бот: ${tg.botFirstName || 'Бот'} (@${tg.botUsername || '?'})`);
+        tgDetails.push(`Бот: ${tg.botFirstName || 'Бот'} (@${tg.botUsername || '?'}${tg.botId ? `, ID ${tg.botId}` : ''})`);
         tgDetails.push(`Webhook в Telegram: ${tg.webhookUrl || 'не привязан'}`);
         tgDetails.push(
           `Секрет подписи (TELEGRAM_WEBHOOK_SECRET): ${tg.hasWebhookSecret ? 'включён' : 'не задан (опционально)'}`
@@ -382,7 +394,7 @@ export const SystemSelfTest: React.FC<{
           `Chat ID для заявок (${tg.adminChatEnvKey || 'ADMIN_CHAT_ID'}): ${tg.adminChatEnvKey ? 'задан' : 'НЕ ЗАДАН'}`
         );
         tgDetails.push(
-          'Памятка: в CRM (crm-otel-shin) должен стоять отдельный служебный бот, а не клиентский бот сайта Otelshin.ru'
+          'Памятка: клиентский бот сайта (ID 7736209408 → www.otelshin.ru/api/telegram-webhook) и служебный бот CRM (→ crm.otelshin.ru/api/bot) должны быть разными.'
         );
 
         const problems: string[] = [];

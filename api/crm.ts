@@ -372,6 +372,16 @@ export default async function handler(req: any, res: any) {
         message: 'Не удалось определить публичный HTTPS URL домена (Vercel / Host). Откройте приложение по боевому домену и повторите попытку.'
       });
     }
+    const tokenBotId = botToken.split(':')[0]?.trim() || '';
+    const isWebsiteClientBot = tokenBotId === '7736209408';
+    const isRestoringWebsiteWebhook = webhookUrl.includes('otelshin.ru/api/telegram-webhook');
+    if (isWebsiteClientBot && !isRestoringWebsiteWebhook) {
+      return res.status(200).json({
+        status: 'error',
+        code: 'WEBSITE_BOT_PROTECTED',
+        message: 'Стоп! В TELEGRAM_BOT_TOKEN сейчас стоит клиентский бот сайта Otelshin.ru (ID 7736209408). Его нельзя привязывать к CRM — замените токен в Vercel (crm-otel-shin) на служебного бота CRM.'
+      });
+    }
     try {
       const webhookPayload: Record<string, any> = {
         url: webhookUrl,
@@ -590,6 +600,7 @@ export default async function handler(req: any, res: any) {
 
     const expectedWebhookUrl = resolveWebhookUrl(req, payload);
     let tgValid = false;
+    let tgBotId = botToken ? (botToken.split(':')[0]?.trim() || '') : '';
     let tgUsername = '';
     let tgFirstName = '';
     let tgWebhookUrl = '';
@@ -607,6 +618,7 @@ export default async function handler(req: any, res: any) {
         const infoData = await infoRes.json().catch(() => null);
         if (meData?.ok) {
           tgValid = true;
+          tgBotId = String(meData.result?.id || tgBotId);
           tgUsername = String(meData.result?.username || '');
           tgFirstName = String(meData.result?.first_name || '');
           tgWebhookUrl = String(infoData?.result?.url || '');
@@ -656,6 +668,7 @@ export default async function handler(req: any, res: any) {
       telegram: {
         hasBotToken: Boolean(botToken),
         tokenValid: tgValid,
+        botId: tgBotId,
         botUsername: tgUsername,
         botFirstName: tgFirstName,
         hasWebhookSecret,

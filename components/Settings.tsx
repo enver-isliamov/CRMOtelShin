@@ -79,14 +79,17 @@ const GeneralSettingsTab: React.FC<{
     onChange: (field: keyof SettingsType, value: any) => void,
     showToast: (message: string, type: 'success' | 'error') => void;
 }> = ({ settings, onChange, showToast }) => {
+    const WEBSITE_CLIENT_BOT_ID = '7736209408';
+    const WEBSITE_CLIENT_WEBHOOK_URL = 'https://www.otelshin.ru/api/telegram-webhook';
     const [isUpdatingWebhook, setIsUpdatingWebhook] = useState(false);
     const [confirmOverwriteExternal, setConfirmOverwriteExternal] = useState(false);
     const [showExternalRestore, setShowExternalRestore] = useState(false);
-    const [externalWebhookUrl, setExternalWebhookUrl] = useState('https://otelshin.ru/api/bot');
+    const [externalWebhookUrl, setExternalWebhookUrl] = useState(WEBSITE_CLIENT_WEBHOOK_URL);
     const [botStatus, setBotStatus] = useState<{
         loading: boolean;
         hasBotToken?: boolean;
         hasAdminChatId?: boolean;
+        botId?: string;
         botUsername?: string;
         botFirstName?: string;
         webhookUrl?: string;
@@ -119,6 +122,7 @@ const GeneralSettingsTab: React.FC<{
                     loading: false,
                     hasBotToken: true,
                     hasAdminChatId: Boolean(result.hasAdminChatId),
+                    botId: result.botInfo?.id ? String(result.botInfo.id) : undefined,
                     botUsername: result.botInfo?.username,
                     botFirstName: result.botInfo?.first_name,
                     webhookUrl: info.url || '',
@@ -187,6 +191,7 @@ const GeneralSettingsTab: React.FC<{
                     loading: false,
                     hasBotToken: true,
                     hasAdminChatId: botStatus.hasAdminChatId,
+                    botId: result.botInfo?.id ? String(result.botInfo.id) : botStatus.botId,
                     botUsername: result.botInfo?.username || botStatus.botUsername,
                     botFirstName: result.botInfo?.first_name || botStatus.botFirstName,
                     webhookUrl: info.url || result.webhookUrl || targetUrl || currentOriginWebhook,
@@ -216,6 +221,8 @@ const GeneralSettingsTab: React.FC<{
         botStatus.expectedWebhookUrl &&
         botStatus.webhookUrl !== botStatus.expectedWebhookUrl
     );
+
+    const isWebsiteClientBot = botStatus.botId === WEBSITE_CLIENT_BOT_ID;
 
     return (
         <div className="space-y-6">
@@ -279,19 +286,47 @@ const GeneralSettingsTab: React.FC<{
                         </div>
 
                         {/* Памятка: 2 разных бота */}
-                        <div className="p-3 rounded-lg bg-white/90 dark:bg-gray-900/70 border border-indigo-200/80 dark:border-indigo-800/80 text-xs text-gray-700 dark:text-gray-300 space-y-1.5">
+                        <div className="p-3 rounded-lg bg-white/90 dark:bg-gray-900/70 border border-indigo-200/80 dark:border-indigo-800/80 text-xs text-gray-700 dark:text-gray-300 space-y-2">
                             <p className="font-bold text-indigo-900 dark:text-indigo-200">
-                                Памятка: не перепутайте двух ботов
+                                Памятка: у вас 2 разных бота (не путать!)
                             </p>
-                            <ul className="space-y-1 list-disc list-inside leading-relaxed">
+                            <ul className="space-y-1.5 list-disc list-inside leading-relaxed">
                                 <li>
-                                    <b>Служебный бот CRM</b> (переменная <code>TELEGRAM_BOT_TOKEN</code> в проекте Vercel <code>crm-otel-shin</code>) — нужен только для CRM (уведомления админу, чат, напоминания, поиск <code>@username</code>). Его Webhook: <code>https://crm.otelshin.ru/api/bot</code>.
+                                    <b>Клиентский бот сайта и ЛК</b> (ID <code>{WEBSITE_CLIENT_BOT_ID}</code>) — отвечает за сайт <b>otelshin.ru</b>, бабл-меню и вход в личный кабинет. Его Webhook: <code>{WEBSITE_CLIENT_WEBHOOK_URL}</code>. <b>Его токен НЕ вставлять в CRM!</b>
                                 </li>
                                 <li>
-                                    <b>Клиентский бот сайта Otelshin.ru</b> — живёт на своём отдельном сервере/проекте (бабл-меню, подтверждение входа в ЛК на сайте). <b>Не вставляйте его токен в CRM</b>, иначе CRM перезапишет его Webhook на себя и отключит от сайта!
+                                    <b>Служебный бот CRM</b> (переменная <code>TELEGRAM_BOT_TOKEN</code> в проекте Vercel <code>crm-otel-shin</code>) — отдельный бот только для CRM. Его Webhook: <code>https://crm.otelshin.ru/api/bot</code>.
                                 </li>
                             </ul>
                         </div>
+
+                        {isWebsiteClientBot && (
+                            <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/50 border-2 border-rose-400 dark:border-rose-700 text-xs text-rose-900 dark:text-rose-100 space-y-2">
+                                <p className="font-bold">
+                                    Внимание! В CRM сейчас вставлен токен клиентского бота сайта Otelshin.ru (ID {WEBSITE_CLIENT_BOT_ID})!
+                                </p>
+                                <p>
+                                    Привязка к CRM заблокирована, чтобы не сломать сайт. Нажмите кнопку ниже, чтобы вернуть Webhook на сайт, а затем в настройках Vercel проекта <code>crm-otel-shin</code> замените <code>TELEGRAM_BOT_TOKEN</code> на токен служебного бота CRM и сделайте Redeploy.
+                                </p>
+                                <div className="flex flex-wrap gap-2">
+                                    <Button
+                                        onClick={() => handleUpdateWebhook(true, WEBSITE_CLIENT_WEBHOOK_URL)}
+                                        disabled={isUpdatingWebhook}
+                                        className="!bg-rose-600 hover:!bg-rose-700 !text-white text-xs"
+                                    >
+                                        {isUpdatingWebhook ? 'Возврат...' : 'Вернуть бота на www.otelshin.ru'}
+                                    </Button>
+                                    <a
+                                        href="https://vercel.com/enver-isliamovs-projects/crm-otel-shin/settings/environment-variables"
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-gray-900 text-rose-800 dark:text-rose-200 font-semibold hover:bg-rose-100 dark:hover:bg-rose-900/40 transition-colors"
+                                    >
+                                        Открыть Vercel (crm-otel-shin) ↗
+                                    </a>
+                                </div>
+                            </div>
+                        )}
 
                         {botStatus.loading ? (
                             <p className="text-xs text-indigo-600 dark:text-indigo-400">Проверка токена и статуса Webhook...</p>
@@ -308,8 +343,8 @@ const GeneralSettingsTab: React.FC<{
                             <div className="p-3 rounded-lg bg-white/80 dark:bg-gray-900/60 border border-indigo-100 dark:border-indigo-800/70 text-xs space-y-1.5">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                     <span className="text-gray-500 dark:text-gray-400">Подключённый к CRM токен:</span>
-                                    <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                                        {botStatus.botFirstName || 'Бот'}{botStatus.botUsername ? ` (@${botStatus.botUsername})` : ''}
+                                    <span className={`font-semibold ${isWebsiteClientBot ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
+                                        {botStatus.botFirstName || 'Бот'}{botStatus.botUsername ? ` (@${botStatus.botUsername})` : ''}{botStatus.botId ? ` · ID ${botStatus.botId}` : ''}
                                     </span>
                                 </div>
                                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -318,7 +353,7 @@ const GeneralSettingsTab: React.FC<{
                                         {botStatus.webhookUrl || 'Не привязан (пусто)'}
                                     </span>
                                 </div>
-                                {webhookMismatch && (
+                                {webhookMismatch && !isWebsiteClientBot && (
                                     <div className="p-2.5 mt-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200 space-y-1">
                                         <p className="font-semibold">
                                             {webhookPointsToOtherSite
@@ -327,7 +362,7 @@ const GeneralSettingsTab: React.FC<{
                                         </p>
                                         {webhookPointsToOtherSite && (
                                             <p className="opacity-90">
-                                                Если это бот клиентского сайта Otelshin.ru — <b>не нажимайте привязку</b>, а замените <code>TELEGRAM_BOT_TOKEN</code> в Vercel проекта <code>crm-otel-shin</code> на токен служебного бота CRM.
+                                                Убедитесь, что это именно служебный бот CRM, а не бот клиентского сайта.
                                             </p>
                                         )}
                                     </div>
@@ -350,7 +385,7 @@ const GeneralSettingsTab: React.FC<{
                             </div>
                         )}
 
-                        {confirmOverwriteExternal && webhookPointsToOtherSite && (
+                        {confirmOverwriteExternal && webhookPointsToOtherSite && !isWebsiteClientBot && (
                             <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-700 text-xs text-rose-800 dark:text-rose-200 space-y-2">
                                 <p className="font-semibold">
                                     Подтвердите перезапись: бот @{botStatus.botUsername || '?'} сейчас работает на <code>{botStatus.webhookUrl}</code>. Привязка переключит его на CRM и отключит от старого сайта!
@@ -384,10 +419,10 @@ const GeneralSettingsTab: React.FC<{
                                     }
                                     handleUpdateWebhook(false);
                                 }} 
-                                disabled={isUpdatingWebhook}
+                                disabled={isUpdatingWebhook || isWebsiteClientBot}
                                 className="!bg-indigo-600 hover:!bg-indigo-700 !text-white text-sm"
                             >
-                                {isUpdatingWebhook ? 'Привязка...' : 'Привязать бота к этому сайту'}
+                                {isUpdatingWebhook ? 'Привязка...' : 'Привязать служебного бота к CRM'}
                             </Button>
                             <Button 
                                 onClick={() => loadBotStatus(false)} 
@@ -397,7 +432,7 @@ const GeneralSettingsTab: React.FC<{
                             >
                                 Проверить статус
                             </Button>
-                            {(botStatus.pendingCount ?? 0) > 0 && (
+                            {(botStatus.pendingCount ?? 0) > 0 && !isWebsiteClientBot && (
                                 <Button
                                     onClick={() => handleUpdateWebhook(true)}
                                     disabled={isUpdatingWebhook}
@@ -420,17 +455,17 @@ const GeneralSettingsTab: React.FC<{
                         {showExternalRestore && (
                             <div className="p-3 rounded-lg bg-white/90 dark:bg-gray-900/70 border border-indigo-200 dark:border-indigo-800 space-y-2 text-xs">
                                 <p className="font-semibold text-gray-800 dark:text-gray-200">
-                                    Экстренный возврат Webhook (если в <code>TELEGRAM_BOT_TOKEN</code> сейчас случайно стоит бот от Otelshin.ru)
+                                    Возврат Webhook на сайт Otelshin.ru
                                 </p>
                                 <p className="text-gray-600 dark:text-gray-400">
-                                    Укажите точный адрес Webhook старого сайта (например, <code>https://otelshin.ru/api/bot</code> или <code>/api/telegram</code>) и нажмите кнопку — затем замените токен в Vercel на служебного бота CRM.
+                                    Адрес сайта: <code>{WEBSITE_CLIENT_WEBHOOK_URL}</code>. После переключения замените <code>TELEGRAM_BOT_TOKEN</code> в Vercel проекта <code>crm-otel-shin</code> на токен служебного бота CRM.
                                 </p>
                                 <div className="flex flex-col sm:flex-row gap-2">
                                     <input
                                         type="url"
                                         value={externalWebhookUrl}
                                         onChange={e => setExternalWebhookUrl(e.target.value)}
-                                        placeholder="https://otelshin.ru/api/bot"
+                                        placeholder={WEBSITE_CLIENT_WEBHOOK_URL}
                                         className="flex-1 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-1.5 text-xs font-mono text-gray-900 dark:text-white"
                                     />
                                     <Button
@@ -443,6 +478,21 @@ const GeneralSettingsTab: React.FC<{
                                 </div>
                             </div>
                         )}
+
+                        {/* Возможности служебного бота CRM */}
+                        <details className="p-3 rounded-lg bg-white/80 dark:bg-gray-900/60 border border-indigo-100 dark:border-indigo-800/70 text-xs text-gray-700 dark:text-gray-300">
+                            <summary className="font-bold text-indigo-900 dark:text-indigo-200 cursor-pointer select-none">
+                                Что умеет служебный бот CRM
+                            </summary>
+                            <ul className="mt-2 space-y-1 list-disc list-inside leading-relaxed">
+                                <li><b>Уведомления админу и менеджерам</b> — присылает в Telegram новые заказы, заявки с лендинга/бота и заявки на выдачу (на <code>ADMIN_CHAT_ID</code> и ID из полей ниже).</li>
+                                <li><b>Отправка чеков и шаблонов</b> — отправка персональных сообщений, чеков и квитанций клиенту прямо из карточки заказа.</li>
+                                <li><b>Массовые рассылки</b> — рассылка по выбранным клиентам (например, должникам или перед сезоном) через раздел «Клиенты».</li>
+                                <li><b>Автонапоминания по расписанию (Cron)</b> — ежедневно проверяет сроки хранения и предупреждает клиентов за 7 дней до окончания и в день просрочки.</li>
+                                <li><b>Встроенный «Чат» в CRM</b> — переписка с клиентами прямо в CRM и сохранение истории сообщений в базе.</li>
+                                <li><b>Определение <code>@username</code> по Chat ID</b> — автоматически подтягивает Telegram-юзернейм клиента в карточку для открытия личного чата по <code>t.me/username</code>.</li>
+                            </ul>
+                        </details>
                     </div>
 
             <hr className="dark:border-gray-700"/>
