@@ -381,6 +381,9 @@ export const SystemSelfTest: React.FC<{
         tgDetails.push(
           `Chat ID для заявок (${tg.adminChatEnvKey || 'ADMIN_CHAT_ID'}): ${tg.adminChatEnvKey ? 'задан' : 'НЕ ЗАДАН'}`
         );
+        tgDetails.push(
+          'Памятка: в CRM (crm-otel-shin) должен стоять отдельный служебный бот, а не клиентский бот сайта Otelshin.ru'
+        );
 
         const problems: string[] = [];
         if (tg.expectedWebhookUrl && !tg.webhookMatches) {
@@ -397,7 +400,12 @@ export const SystemSelfTest: React.FC<{
           tgStatus = tg.lastError ? 'error' : 'warn';
           tgSummary = `@${tg.botUsername || '?'} подключён, но: ${problems.join('; ')}`;
           if (tg.expectedWebhookUrl && (!tg.webhookMatches || tg.lastError)) {
-            tgFixSteps.push('Нажмите кнопку «Привязать / обновить Webhook сейчас» — она привяжет бота к этому домену и передаст TELEGRAM_WEBHOOK_SECRET.');
+            if (tg.webhookUrl && !tg.webhookMatches) {
+              tgFixSteps.push(
+                `Сначала убедитесь, что @${tg.botUsername || '?'} — это именно служебный бот CRM, а не клиентский бот сайта (сейчас его Webhook ведёт на ${tg.webhookUrl}).`
+              );
+            }
+            tgFixSteps.push('Нажмите кнопку «Привязать / обновить Webhook сейчас» только для служебного бота CRM — она привяжет бота к этому домену и передаст TELEGRAM_WEBHOOK_SECRET.');
             tgAction = {
               label:
                 isActionRunning === 'bind_webhook'

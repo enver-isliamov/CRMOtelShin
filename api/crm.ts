@@ -379,7 +379,7 @@ export default async function handler(req: any, res: any) {
         drop_pending_updates: Boolean(payload?.dropPendingUpdates)
       };
       const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
-      if (webhookSecret) {
+      if (webhookSecret && !payload?.skipSecretToken) {
         webhookPayload.secret_token = webhookSecret;
       }
       const hookResponse = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook`, {

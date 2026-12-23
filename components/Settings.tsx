@@ -80,6 +80,9 @@ const GeneralSettingsTab: React.FC<{
     showToast: (message: string, type: 'success' | 'error') => void;
 }> = ({ settings, onChange, showToast }) => {
     const [isUpdatingWebhook, setIsUpdatingWebhook] = useState(false);
+    const [confirmOverwriteExternal, setConfirmOverwriteExternal] = useState(false);
+    const [showExternalRestore, setShowExternalRestore] = useState(false);
+    const [externalWebhookUrl, setExternalWebhookUrl] = useState('https://otelshin.ru/api/bot');
     const [botStatus, setBotStatus] = useState<{
         loading: boolean;
         hasBotToken?: boolean;
@@ -159,7 +162,12 @@ const GeneralSettingsTab: React.FC<{
         loadBotStatus(true);
     }, []);
 
-    const handleUpdateWebhook = async (dropPendingUpdates = false) => {
+    const handleUpdateWebhook = async (dropPendingUpdates = false, customUrl?: string) => {
+        const targetUrl = customUrl ? customUrl.trim() : currentOriginWebhook || undefined;
+        if (customUrl && (!targetUrl || !targetUrl.startsWith('https://'))) {
+            showToast('Укажите корректный HTTPS адрес (например, https://otelshin.ru/api/bot)', 'error');
+            return;
+        }
         setIsUpdatingWebhook(true);
         try {
             const res = await authFetch('/api/crm', {
@@ -167,8 +175,9 @@ const GeneralSettingsTab: React.FC<{
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     action: 'set_bot_webhook',
-                    webhookUrl: currentOriginWebhook || undefined,
+                    webhookUrl: targetUrl,
                     dropPendingUpdates,
+                    skipSecretToken: Boolean(customUrl),
                 })
             });
             const result = await res.json();
@@ -180,12 +189,13 @@ const GeneralSettingsTab: React.FC<{
                     hasAdminChatId: botStatus.hasAdminChatId,
                     botUsername: result.botInfo?.username || botStatus.botUsername,
                     botFirstName: result.botInfo?.first_name || botStatus.botFirstName,
-                    webhookUrl: info.url || result.webhookUrl || currentOriginWebhook,
+                    webhookUrl: info.url || result.webhookUrl || targetUrl || currentOriginWebhook,
                     expectedWebhookUrl: currentOriginWebhook || result.webhookUrl || '',
                     pendingCount: info.pending_update_count ?? 0,
                     lastError: info.last_error_message || '',
                     errorMessage: undefined,
                 });
+                setConfirmOverwriteExternal(false);
                 showToast(result.message, 'success');
             } else {
                 throw new Error(result.message);
@@ -200,6 +210,12 @@ const GeneralSettingsTab: React.FC<{
     const webhookMismatch =
         Boolean(botStatus.expectedWebhookUrl) &&
         botStatus.webhookUrl !== botStatus.expectedWebhookUrl;
+
+    const webhookPointsToOtherSite = Boolean(
+        botStatus.webhookUrl &&
+        botStatus.expectedWebhookUrl &&
+        botStatus.webhookUrl !== botStatus.expectedWebhookUrl
+    );
 
     return (
         <div className="space-y-6">
@@ -250,10 +266,31 @@ const GeneralSettingsTab: React.FC<{
                                 <BotIcon /> Telegram Бот и Webhook
                             </h4>
                             {botStatus.botUsername && (
-                                <span className="text-xs font-semibold px-2 py-0.5 rounded-md bg-white/80 dark:bg-gray-800 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-700">
-                                    @{botStatus.botUsername}
-                                </span>
+                                <a
+                                    href={`https://t.me/${botStatus.botUsername}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="text-xs font-semibold px-2 py-0.5 rounded-md bg-white/80 dark:bg-gray-800 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-700 hover:underline"
+                                    title="Открыть этого бота в Telegram"
+                                >
+                                    @{botStatus.botUsername} ↗
+                                </a>
                             )}
+                        </div>
+
+                        {/* Памятка: 2 разных бота */}
+                        <div className="p-3 rounded-lg bg-white/90 dark:bg-gray-900/70 border border-indigo-200/80 dark:border-indigo-800/80 text-xs text-gray-700 dark:text-gray-300 space-y-1.5">
+                            <p className="font-bold text-indigo-900 dark:text-indigo-200">
+                                Памятка: не перепутайте двух ботов
+                            </p>
+                            <ul className="space-y-1 list-disc list-inside leading-relaxed">
+                                <li>
+                                    <b>Служебный бот CRM</b> (переменная <code>TELEGRAM_BOT_TOKEN</code> в проекте Vercel <code>crm-otel-shin</code>) — нужен только для CRM (уведомления админу, чат, напоминания, поиск <code>@username</code>). Его Webhook: <code>https://crm.otelshin.ru/api/bot</code>.
+                                </li>
+                                <li>
+                                    <b>Клиентский бот сайта Otelshin.ru</b> — живёт на своём отдельном сервере/проекте (бабл-меню, подтверждение входа в ЛК на сайте). <b>Не вставляйте его токен в CRM</b>, иначе CRM перезапишет его Webhook на себя и отключит от сайта!
+                                </li>
+                            </ul>
                         </div>
 
                         {botStatus.loading ? (
@@ -270,9 +307,9 @@ const GeneralSettingsTab: React.FC<{
                         ) : (
                             <div className="p-3 rounded-lg bg-white/80 dark:bg-gray-900/60 border border-indigo-100 dark:border-indigo-800/70 text-xs space-y-1.5">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <span className="text-gray-500 dark:text-gray-400">Токен на сервере:</span>
+                                    <span className="text-gray-500 dark:text-gray-400">Подключённый к CRM токен:</span>
                                     <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                                        Активен ({botStatus.botFirstName || 'Бот'}{botStatus.botUsername ? ` · @${botStatus.botUsername}` : ''})
+                                        {botStatus.botFirstName || 'Бот'}{botStatus.botUsername ? ` (@${botStatus.botUsername})` : ''}
                                     </span>
                                 </div>
                                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -282,9 +319,18 @@ const GeneralSettingsTab: React.FC<{
                                     </span>
                                 </div>
                                 {webhookMismatch && (
-                                    <p className="text-amber-700 dark:text-amber-300 pt-1">
-                                        Webhook не совпадает с текущим доменом (<code>{botStatus.expectedWebhookUrl}</code>). Нажмите «Привязать бота к этому сайту».
-                                    </p>
+                                    <div className="p-2.5 mt-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200 space-y-1">
+                                        <p className="font-semibold">
+                                            {webhookPointsToOtherSite
+                                                ? `Осторожно: сейчас @${botStatus.botUsername || 'бот'} привязан к другому адресу (${botStatus.webhookUrl}).`
+                                                : `Webhook не привязан к текущему домену (${botStatus.expectedWebhookUrl}).`}
+                                        </p>
+                                        {webhookPointsToOtherSite && (
+                                            <p className="opacity-90">
+                                                Если это бот клиентского сайта Otelshin.ru — <b>не нажимайте привязку</b>, а замените <code>TELEGRAM_BOT_TOKEN</code> в Vercel проекта <code>crm-otel-shin</code> на токен служебного бота CRM.
+                                            </p>
+                                        )}
+                                    </div>
                                 )}
                                 {(botStatus.pendingCount ?? 0) > 0 && (
                                     <p className="text-amber-700 dark:text-amber-300">
@@ -304,9 +350,40 @@ const GeneralSettingsTab: React.FC<{
                             </div>
                         )}
 
+                        {confirmOverwriteExternal && webhookPointsToOtherSite && (
+                            <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-700 text-xs text-rose-800 dark:text-rose-200 space-y-2">
+                                <p className="font-semibold">
+                                    Подтвердите перезапись: бот @{botStatus.botUsername || '?'} сейчас работает на <code>{botStatus.webhookUrl}</code>. Привязка переключит его на CRM и отключит от старого сайта!
+                                </p>
+                                <div className="flex flex-wrap gap-2">
+                                    <Button
+                                        onClick={() => handleUpdateWebhook(false)}
+                                        disabled={isUpdatingWebhook}
+                                        className="!bg-rose-600 hover:!bg-rose-700 !text-white text-xs"
+                                    >
+                                        {isUpdatingWebhook ? 'Привязка...' : 'Да, это служебный бот CRM — переключить'}
+                                    </Button>
+                                    <Button
+                                        onClick={() => setConfirmOverwriteExternal(false)}
+                                        disabled={isUpdatingWebhook}
+                                        variant="outline"
+                                        className="text-xs"
+                                    >
+                                        Отмена
+                                    </Button>
+                                </div>
+                            </div>
+                        )}
+
                         <div className="flex flex-wrap gap-2">
                             <Button 
-                                onClick={() => handleUpdateWebhook(false)} 
+                                onClick={() => {
+                                    if (webhookPointsToOtherSite && !confirmOverwriteExternal) {
+                                        setConfirmOverwriteExternal(true);
+                                        return;
+                                    }
+                                    handleUpdateWebhook(false);
+                                }} 
                                 disabled={isUpdatingWebhook}
                                 className="!bg-indigo-600 hover:!bg-indigo-700 !text-white text-sm"
                             >
@@ -330,7 +407,42 @@ const GeneralSettingsTab: React.FC<{
                                     Перепривязать и сбросить очередь ({botStatus.pendingCount})
                                 </Button>
                             )}
+                            <Button
+                                onClick={() => setShowExternalRestore(prev => !prev)}
+                                disabled={isUpdatingWebhook}
+                                variant="outline"
+                                className="text-sm"
+                            >
+                                {showExternalRestore ? 'Скрыть возврат Webhook' : 'Вернуть Webhook другому сайту'}
+                            </Button>
                         </div>
+
+                        {showExternalRestore && (
+                            <div className="p-3 rounded-lg bg-white/90 dark:bg-gray-900/70 border border-indigo-200 dark:border-indigo-800 space-y-2 text-xs">
+                                <p className="font-semibold text-gray-800 dark:text-gray-200">
+                                    Экстренный возврат Webhook (если в <code>TELEGRAM_BOT_TOKEN</code> сейчас случайно стоит бот от Otelshin.ru)
+                                </p>
+                                <p className="text-gray-600 dark:text-gray-400">
+                                    Укажите точный адрес Webhook старого сайта (например, <code>https://otelshin.ru/api/bot</code> или <code>/api/telegram</code>) и нажмите кнопку — затем замените токен в Vercel на служебного бота CRM.
+                                </p>
+                                <div className="flex flex-col sm:flex-row gap-2">
+                                    <input
+                                        type="url"
+                                        value={externalWebhookUrl}
+                                        onChange={e => setExternalWebhookUrl(e.target.value)}
+                                        placeholder="https://otelshin.ru/api/bot"
+                                        className="flex-1 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-1.5 text-xs font-mono text-gray-900 dark:text-white"
+                                    />
+                                    <Button
+                                        onClick={() => handleUpdateWebhook(true, externalWebhookUrl)}
+                                        disabled={isUpdatingWebhook || !externalWebhookUrl.trim()}
+                                        className="!bg-amber-600 hover:!bg-amber-700 !text-white text-xs whitespace-nowrap"
+                                    >
+                                        Переключить @{botStatus.botUsername || 'бота'} на этот URL
+                                    </Button>
+                                </div>
+                            </div>
+                        )}
                     </div>
 
             <hr className="dark:border-gray-700"/>
