@@ -12,6 +12,8 @@ import { SeasonalSwapModal } from './ui/SeasonalSwapModal';
 import { AddServiceModal } from './ui/AddServiceModal';
 import { DebtManagementModal } from './ui/DebtManagementModal';
 import { RussianCarPlateBadge } from './ui/CarPlateBadge';
+import { TelegramQrScannerModal } from './ui/TelegramQrScannerModal';
+import { ParsedTelegramQr } from '../utils/telegramQrParser';
 import { escapeHtmlText, sanitizeHtmlForEditor } from '../utils/sanitizeHtml';
 import {
     buildLegacyServiceFlags,
@@ -51,7 +53,8 @@ import {
     MapPinIcon,
     ArrowTopRightOnSquareIcon,
     EllipsisHorizontalIcon,
-    XMarkIcon
+    XMarkIcon,
+    QrCodeIcon
 } from './icons/Icons';
 
 // Avoid repeating automatic Telegram getChat lookups for the same Chat ID in one session
@@ -317,6 +320,7 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
     const [selectedLightboxUrl, setSelectedLightboxUrl] = useState<string | null>(null);
     const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
     const [isResolvingTgUsername, setIsResolvingTgUsername] = useState(false);
+    const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
     const syncedOverdueRef = useRef<Set<string>>(new Set());
 
     const debtBreakdown = useMemo(() => computeClientDebtBreakdown(client), [client]);
@@ -427,6 +431,49 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
             showToast(err?.message || 'Не удалось получить @username из Telegram', 'error');
         } finally {
             setIsResolvingTgUsername(false);
+        }
+    };
+
+    const handleTelegramQrDetected = async (parsed: ParsedTelegramQr) => {
+        if (!client) return;
+        const updates: Partial<Client> = {};
+        const recognizedParts: string[] = [];
+
+        if (parsed.chatId) {
+            updates['Chat ID'] = parsed.chatId;
+            recognizedParts.push(`ID ${parsed.chatId}`);
+        }
+        if (parsed.username) {
+            updates['Telegram Username'] = parsed.username;
+            recognizedParts.push(parsed.username);
+        }
+
+        // If QR gave a numeric Chat ID without @username, try resolving @username via bot before saving
+        if (parsed.chatId && !parsed.username) {
+            try {
+                const res = await api.resolveTelegramUsername(parsed.chatId, client.id);
+                if (res.found && res.username) {
+                    updates['Telegram Username'] = res.username;
+                    recognizedParts.push(res.username);
+                }
+            } catch {
+                // Non-fatal
+            }
+        }
+
+        if (Object.keys(updates).length === 0) {
+            showToast('В QR-коде не найден Telegram @username или Chat ID', 'error');
+            return;
+        }
+
+        const updatedClient: Client = { ...client, ...updates };
+        setClient(updatedClient);
+        try {
+            await api.updateClient(updatedClient);
+            refreshData();
+            showToast(`Telegram обновлён из QR: ${recognizedParts.join(' · ')}`, 'success');
+        } catch (err: any) {
+            showToast(err?.message || 'Не удалось сохранить данные из QR', 'error');
         }
     };
 
@@ -1512,6 +1559,15 @@ ${bd.totalDebt > 0 ? `❗️ <b>К оплате (Долг):</b> ${escapeHtmlText
                                                             {isResolvingTgUsername ? '...' : telegramUsername ? '↻' : 'Узнать @'}
                                                         </button>
                                                     )}
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setIsQrScannerOpen(true)}
+                                                        className="p-1 rounded text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition-colors shrink-0"
+                                                        title="Сканировать Telegram QR клиента (камера или галерея)"
+                                                        aria-label="Сканировать QR-код Telegram"
+                                                    >
+                                                        <QrCodeIcon className="w-3.5 h-3.5" />
+                                                    </button>
                                                     {telegramExternalUrl && (
                                                         <a
                                                             href={telegramExternalUrl}
@@ -2222,6 +2278,11 @@ ${bd.totalDebt > 0 ? `❗️ <b>К оплате (Долг):</b> ${escapeHtmlText
                     </div>
                 </div>
             )}
+            <TelegramQrScannerModal
+                isOpen={isQrScannerOpen}
+                onClose={() => setIsQrScannerOpen(false)}
+                onDetected={handleTelegramQrDetected}
+            />
         </div>
     );
 };

@@ -21,9 +21,11 @@ import {
     WASH_PRICE_BY_TIER,
 } from '../utils/additionalServices';
 
-import { UserIcon, TireIcon, CreditCardIcon, ArrowLeftIcon, CheckIcon, PhoneIcon, MapPinIcon, ChatIcon, BanknotesIcon, WarehouseIcon, CalendarDaysIcon, CurrencyRubleIcon } from './icons/Icons';
+import { UserIcon, TireIcon, CreditCardIcon, ArrowLeftIcon, CheckIcon, PhoneIcon, MapPinIcon, ChatIcon, BanknotesIcon, WarehouseIcon, CalendarDaysIcon, CurrencyRubleIcon, QrCodeIcon } from './icons/Icons';
 import { RussianCarPlateBadge } from './ui/CarPlateBadge';
+import { TelegramQrScannerModal } from './ui/TelegramQrScannerModal';
 import { normalizeTelegramUsername } from '../utils/debtBilling';
+import { ParsedTelegramQr } from '../utils/telegramQrParser';
 
 const SpinnerIcon: React.FC<{className?: string}> = ({ className="h-6 w-6" }) => <svg className={`animate-spin ${className}`} xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>;
 
@@ -569,6 +571,7 @@ export const AddClient: React.FC<{
     // Keep local toast for VALIDATION errors that prevent the process from starting
     const [validationToast, setValidationToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
     const [isResolvingTgUsername, setIsResolvingTgUsername] = useState(false);
+    const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
     
     // Handlers
     const handleChange = useCallback((updates: Partial<Client>) => {
@@ -633,6 +636,55 @@ export const AddClient: React.FC<{
             });
         } finally {
             setIsResolvingTgUsername(false);
+        }
+    };
+
+    const handleTelegramQrDetected = async (parsed: ParsedTelegramQr) => {
+        const updates: Partial<Client> = {};
+        const recognizedParts: string[] = [];
+
+        if (parsed.chatId) {
+            updates['Chat ID'] = parsed.chatId;
+            recognizedParts.push(`ID ${parsed.chatId}`);
+        }
+        if (parsed.username) {
+            updates['Telegram Username'] = parsed.username;
+            recognizedParts.push(parsed.username);
+        }
+        if (parsed.phone && !String(formData['Телефон'] || '').trim()) {
+            const localPhone = parsed.phone.startsWith('+7') ? parsed.phone.slice(2) : parsed.phone;
+            updates['Телефон'] = localPhone;
+            recognizedParts.push(parsed.phone);
+        }
+        if (parsed.name && !String(formData['Имя клиента'] || '').trim()) {
+            updates['Имя клиента'] = parsed.name;
+        }
+
+        if (Object.keys(updates).length > 0) {
+            handleChange(updates);
+            setValidationToast({
+                message: `QR распознан: ${recognizedParts.join(' · ')}`,
+                type: 'success',
+            });
+        }
+
+        // If QR gave a numeric Chat ID without @username, automatically resolve @username via bot
+        if (parsed.chatId && !parsed.username) {
+            setIsResolvingTgUsername(true);
+            try {
+                const res = await api.resolveTelegramUsername(parsed.chatId, sourceClient?.id);
+                if (res.found && res.username) {
+                    handleChange({ 'Telegram Username': res.username });
+                    setValidationToast({
+                        message: `QR распознан: ID ${parsed.chatId} и ${res.username}`,
+                        type: 'success',
+                    });
+                }
+            } catch {
+                // Silent fallback — Chat ID is already filled
+            } finally {
+                setIsResolvingTgUsername(false);
+            }
         }
     };
 
@@ -1017,13 +1069,21 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>Долг:</b> ${formatCurrency(cli
 
                                 {/* 4. TELEGRAM CHAT ID */}
                                 <div>
-                                    <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-gray-300 mb-1.5 flex items-center justify-between min-h-[22px]">
-                                        <span className="flex items-center gap-1.5">
+                                    <div className="flex items-center justify-between mb-1.5 min-h-[22px] gap-1">
+                                        <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-gray-300 flex items-center gap-1.5">
                                             <ChatIcon className="w-3.5 h-3.5 text-blue-500" />
                                             <span>Telegram Chat ID</span>
-                                        </span>
-                                        <span className="text-[10px] text-blue-600 dark:text-blue-400 font-medium">для бота и чеков</span>
-                                    </label>
+                                        </label>
+                                        <button
+                                            type="button"
+                                            onClick={() => setIsQrScannerOpen(true)}
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-[10px] font-bold transition-colors"
+                                            title="Сканировать QR-код Telegram клиента (камера или галерея)"
+                                        >
+                                            <QrCodeIcon className="w-3.5 h-3.5" />
+                                            <span>QR</span>
+                                        </button>
+                                    </div>
                                     <div className="relative">
                                         <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-blue-500">
                                             <span className="font-bold text-xs">#</span>
@@ -1034,11 +1094,20 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>Долг:</b> ${formatCurrency(cli
                                             value={formData['Chat ID']}
                                             onChange={handleInputChange}
                                             placeholder="123456789"
-                                            className="block w-full rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-900/40 text-gray-900 dark:text-white py-2.5 pl-8 pr-3.5 text-sm font-mono placeholder:text-gray-400 focus:bg-white dark:focus:bg-gray-800 focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 transition-all font-medium"
+                                            className="block w-full rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-900/40 text-gray-900 dark:text-white py-2.5 pl-8 pr-10 text-sm font-mono placeholder:text-gray-400 focus:bg-white dark:focus:bg-gray-800 focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 transition-all font-medium"
                                         />
+                                        <button
+                                            type="button"
+                                            onClick={() => setIsQrScannerOpen(true)}
+                                            className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                                            title="Сканировать QR-код из камеры или галереи"
+                                            aria-label="Сканировать QR-код Telegram"
+                                        >
+                                            <QrCodeIcon className="w-4 h-4" />
+                                        </button>
                                     </div>
                                     <span className="text-[10px] text-gray-400 mt-1 block">
-                                        ID для отправки уведомлений и чеков через бота
+                                        ID для бота или нажмите QR для сканирования профиля
                                     </span>
                                 </div>
 
@@ -1579,6 +1648,11 @@ ${Number(client['Долг']) > 0 ? `❗️ <b>Долг:</b> ${formatCurrency(cli
                     </div>
                 </form>
             </div>
+            <TelegramQrScannerModal
+                isOpen={isQrScannerOpen}
+                onClose={() => setIsQrScannerOpen(false)}
+                onDetected={handleTelegramQrDetected}
+            />
         </div>
     );
 };
