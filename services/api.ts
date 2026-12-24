@@ -1072,6 +1072,57 @@ export class PostgresCRMProvider implements ICRMProvider {
         }
     }
 
+    async resolveTelegramChatId(
+        username?: string,
+        phone?: string
+    ): Promise<{
+        success: boolean;
+        found: boolean;
+        chatId: string;
+        source?: 'database' | 'telegram' | null;
+        message: string;
+    }> {
+        const cleanUser = String(username || '').trim();
+        const cleanPhone = String(phone || '').trim();
+        if (!cleanUser && !cleanPhone) {
+            return { success: false, found: false, chatId: '', message: 'Не указан @username или телефон.' };
+        }
+        try {
+            const res = await authFetch('/api/crm', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'resolve_telegram_chat_id',
+                    username: cleanUser || undefined,
+                    phone: cleanPhone || undefined,
+                }),
+            });
+            const data = await res.json().catch(() => null);
+            if (!res.ok || !data || data.status !== 'success') {
+                return {
+                    success: false,
+                    found: false,
+                    chatId: '',
+                    message: data?.message || `Ошибка сервера (HTTP ${res.status})`,
+                };
+            }
+            return {
+                success: true,
+                found: Boolean(data.found && data.chatId),
+                chatId: String(data.chatId || ''),
+                source: data.source || null,
+                message: String(data.message || ''),
+            };
+        } catch (e: any) {
+            return {
+                success: false,
+                found: false,
+                chatId: '',
+                message: e?.message || 'Не удалось выполнить поиск Chat ID.',
+            };
+        }
+    }
+
     async bulkSendMessage(clientIds: string[], templateName: string): Promise<void> {
         await this.executeQuery('bulksend', { clientIds, templateName });
     }
@@ -1201,6 +1252,8 @@ export const api = {
     sendMessage: (chatId: string | number, message: string) => postgresProvider.sendMessage(chatId, message),
     resolveTelegramUsername: (chatId: string | number, clientId?: string) =>
         postgresProvider.resolveTelegramUsername(chatId, clientId),
+    resolveTelegramChatId: (username?: string, phone?: string) =>
+        postgresProvider.resolveTelegramChatId(username, phone),
     bulkSendMessage: (clientIds: string[], templateName: string) => postgresProvider.bulkSendMessage(clientIds, templateName),
     uploadFile: (file: File, client: Partial<Client>) => postgresProvider.uploadFile(file, client),
     fetchPhotosForContract: (contractNumber?: string, clientId?: string) => postgresProvider.fetchPhotos(contractNumber, clientId),

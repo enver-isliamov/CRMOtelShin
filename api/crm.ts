@@ -528,6 +528,95 @@ export default async function handler(req: any, res: any) {
     }
   }
 
+  if (action === 'resolve_telegram_chat_id') {
+    const cleanUsername = String(payload.username || '')
+      .trim()
+      .replace(/^@+/, '')
+      .toLowerCase();
+    const phoneDigits = String(payload.phone || '').replace(/\D/g, '');
+    const phoneTail = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : '';
+
+    if (!cleanUsername && !phoneTail) {
+      return res.status(200).json({
+        status: 'error',
+        message: 'Не передан @username или телефон для поиска Chat ID.',
+      });
+    }
+
+    let foundChatId = '';
+    let foundSource: 'database' | 'telegram' | null = null;
+
+    // 1. Check CRM PostgreSQL clients (active + archived) by Telegram Username or phone tail
+    try {
+      const optionalPool = getDbPool();
+      if (cleanUsername) {
+        const byUserRes = await optionalPool.query(
+          `SELECT COALESCE(NULLIF(TRIM(chat_id), ''), NULLIF(TRIM(data->>'Chat ID'), '')) AS cid
+           FROM clients
+           WHERE LOWER(REPLACE(COALESCE(data->>'Telegram Username', ''), '@', '')) = $1
+             AND COALESCE(NULLIF(TRIM(chat_id), ''), NULLIF(TRIM(data->>'Chat ID'), '')) ~ '^[0-9]{5,15}$'
+           ORDER BY updated_at DESC NULLS LAST
+           LIMIT 1`,
+          [cleanUsername]
+        );
+        const cid = String(byUserRes.rows[0]?.cid || '').trim();
+        if (/^\d{5,15}$/.test(cid)) {
+          foundChatId = cid;
+          foundSource = 'database';
+        }
+      }
+
+      if (!foundChatId && phoneTail) {
+        const byPhoneRes = await optionalPool.query(
+          `SELECT COALESCE(NULLIF(TRIM(chat_id), ''), NULLIF(TRIM(data->>'Chat ID'), '')) AS cid
+           FROM clients
+           WHERE RIGHT(regexp_replace(COALESCE(phone, data->>'Телефон', ''), '\\D', '', 'g'), 10) = $1
+             AND COALESCE(NULLIF(TRIM(chat_id), ''), NULLIF(TRIM(data->>'Chat ID'), '')) ~ '^[0-9]{5,15}$'
+           ORDER BY updated_at DESC NULLS LAST
+           LIMIT 1`,
+          [phoneTail]
+        );
+        const cid = String(byPhoneRes.rows[0]?.cid || '').trim();
+        if (/^\d{5,15}$/.test(cid)) {
+          foundChatId = cid;
+          foundSource = 'database';
+        }
+      }
+    } catch (dbErr) {
+      console.warn('[resolve_telegram_chat_id] DB lookup skipped:', (dbErr as any)?.message || dbErr);
+    }
+
+    // 2. Fallback: Telegram Bot API getChat?chat_id=@username (works for public chats/channels)
+    if (!foundChatId && cleanUsername) {
+      const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+      if (botToken) {
+        try {
+          const tgResp = await fetch(
+            `https://api.telegram.org/bot${botToken}/getChat?chat_id=${encodeURIComponent(`@${cleanUsername}`)}`
+          );
+          const tgData = await tgResp.json().catch(() => null);
+          const tgId = tgData?.ok && tgData?.result?.id ? String(tgData.result.id) : '';
+          if (/^-?\d{5,15}$/.test(tgId)) {
+            foundChatId = tgId;
+            foundSource = 'telegram';
+          }
+        } catch {
+          // Ignore Telegram API error (Telegram hides private user numeric IDs from @username lookups)
+        }
+      }
+    }
+
+    return res.status(200).json({
+      status: 'success',
+      found: Boolean(foundChatId),
+      chatId: foundChatId,
+      source: foundSource,
+      message: foundChatId
+        ? `Найден Chat ID: ${foundChatId}`
+        : 'Telegram не отдаёт числовой Chat ID по @username для новых пользователей — он заполнится автоматически, когда клиент запустит бота.',
+    });
+  }
+
   if (action === 'system_self_test') {
     const pgKeyCandidates = [
       'POSTGRES_URL',

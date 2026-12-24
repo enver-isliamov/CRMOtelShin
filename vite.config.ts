@@ -136,6 +136,7 @@ function crmApiDevPlugin() {
                 'set_bot_webhook',
                 'sendMessage',
                 'resolve_telegram_username',
+                'resolve_telegram_chat_id',
                 'system_self_test',
               ].includes(parsed.action)
             );

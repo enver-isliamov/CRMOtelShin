@@ -461,6 +461,20 @@ export const ClientDetailsPage: React.FC<ClientDetailsPageProps> = ({ clients, a
             }
         }
 
+        // If QR gave @username without numeric Chat ID and client doesn't have one yet, try finding Chat ID in CRM/Telegram
+        const existingNumericId = /^\d{5,15}$/.test(String(client['Chat ID'] || '').trim());
+        if (!parsed.chatId && !existingNumericId && (parsed.username || parsed.phone || client['Телефон'])) {
+            try {
+                const res = await api.resolveTelegramChatId(parsed.username, parsed.phone || client['Телефон']);
+                if (res.found && res.chatId) {
+                    updates['Chat ID'] = res.chatId;
+                    recognizedParts.push(`ID ${res.chatId}`);
+                }
+            } catch {
+                // Non-fatal
+            }
+        }
+
         if (Object.keys(updates).length === 0) {
             showToast('В QR-коде не найден Telegram @username или Chat ID', 'error');
             return;
